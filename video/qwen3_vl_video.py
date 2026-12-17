@@ -189,7 +189,8 @@ def make_static_cache(text_config, max_cache_len, dtype, device, tp_size=1):
 
 
 def _logits(model, hidden):
-    return model.lm_head(hidden[:, -1:])[:, -1]
+    """The greedy next token [1, 1] (argmax inside the graph: no separate argmax graph per step)."""
+    return model.lm_head(hidden[:, -1:])[:, -1].argmax(-1, keepdim=True)
 
 
 def make_step(model, compile=False):
@@ -223,18 +224,21 @@ def split_video_tokens(input_ids, video_token_id):
 
 
 def greedy_generate(step, prefill, prompt_len, rope_delta, cache, max_new_tokens, device, sync=lambda: None):
-    """Greedy over two graphs: prefill (returns logits, timing its vision part) and a 1-token decode.
+    """Greedy over two graphs: prefill (returns the first token, timing its vision part) and a 1-token decode.
     Reuse the same cache across calls (reset here): a new cache object would fail dynamo's guards.
     Returns (new_tokens [1, n], ttft_s, decode_s)."""
     cache.reset()
+    # every decode position on the device up front: no host-to-device copy per step
+    positions = [decode_positions(prompt_len + i, rope_delta, device) for i in range(max_new_tokens - 1)]
+    sync()
     t0 = time.time()
-    nxt = prefill(cache).argmax(-1, keepdim=True)
+    nxt = prefill(cache)
     sync()
     ttft = time.time() - t0
     tokens = [nxt]
     t1 = time.time()
-    for i in range(max_new_tokens - 1):
-        nxt = step(nxt, cache, decode_positions(prompt_len + i, rope_delta, device)).argmax(-1, keepdim=True)
+    for pos in positions:
+        nxt = step(nxt, cache, pos)
         tokens.append(nxt)
     sync()
     return torch.cat(tokens, dim=-1), ttft, time.time() - t1
@@ -252,3 +256,81 @@ def matching_prefix(a, b):
             break
         n += 1
     return n
+
+
+# ---------------------------------------------------------------- experts split on the intermediate dim (TP), NKI decode
+# Loaded with EP 2 (64 whole experts a rank: what fits in memory), each decode step of the stock-shaped experts gathers
+# the 8 routed experts' weights into a new tensor on BOTH ranks (half of them masked). `to_tp_experts` re-lays the
+# experts once after load so that every rank holds every expert's 1/TP slice of the intermediate dim (the same bytes
+# per rank), in nkilib's layout; the decode then runs nkilib moe_tkg in selective mode (reads only the 8 routed
+# experts' slices, no copy) and the prefill the dense static path; one all-reduce sums the TP partials.
+
+
+def to_tp_experts(model):
+    """Re-shard every layer's experts from EP (whole experts per rank) to TP on the intermediate dim, in place."""
+    import torch.distributed as dist
+
+    world, rank = dist.get_world_size(), dist.get_rank()
+    for layer in model.model.language_model.layers:
+        ex = layer.mlp.experts
+        gu, dn = ex.gate_up_proj, ex.down_proj
+        gu = gu.to_local() if hasattr(gu, "to_local") else gu  # [E_local, 2I, H]
+        dn = dn.to_local() if hasattr(dn, "to_local") else dn  # [E_local, H, I]
+        e_local, two_i, h = gu.shape
+        inter = two_i // 2
+        rows = inter // world
+        s = rank * rows
+        full_gu = gu.new_empty(e_local * world, two_i, h)
+        dist.all_gather_into_tensor(full_gu, gu.contiguous())
+        gate, up = full_gu[:, s:s + rows, :], full_gu[:, inter + s:inter + s + rows, :]
+        layer.mlp.nk_gate_up = torch.stack([gate.transpose(1, 2), up.transpose(1, 2)], dim=2).contiguous()  # [E,H,2,r]
+        del full_gu, gate, up
+        full_dn = dn.new_empty(e_local * world, h, inter)
+        dist.all_gather_into_tensor(full_dn, dn.contiguous())
+        layer.mlp.nk_down = full_dn[:, :, s:s + rows].transpose(1, 2).contiguous()  # [E, r, H]
+        del full_dn
+        del ex.gate_up_proj, ex.down_proj  # free the EP copies
+        layer.mlp.forward = _tp_moe_forward.__get__(layer.mlp)
+    torch.neuron.synchronize()
+
+
+def _moe_tkg_selective(hidden, gate_up, down, affinities, index):
+    from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
+    from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
+
+    return moe_tkg(hidden, gate_up, down, affinities, index, is_all_expert=False, activation_fn=ActFnType.SiLU,
+                   expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
+
+
+_NKI = {}
+
+
+def _selective_kernel():
+    if "moe" not in _NKI:
+        import os
+
+        import nki
+        from torch_neuronx.nki_hop import wrap_nki
+
+        _NKI["moe"] = wrap_nki(nki.jit(_moe_tkg_selective))[int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
+    return _NKI["moe"]
+
+
+def _tp_moe_forward(self, hidden_states):
+    from torch.distributed import _functional_collectives as fc
+
+    b, t, h = hidden_states.shape
+    x = hidden_states.view(-1, h)
+    _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
+    n_exp = self.nk_gate_up.shape[0]
+    aff = torch.zeros(x.shape[0], n_exp, dtype=torch.float32, device=x.device).scatter(1, index, weights.float())
+    if x.shape[0] <= 8 and x.device.type == "neuron":
+        out = _selective_kernel()(x, self.nk_gate_up, self.nk_down, aff, index.to(torch.int32))
+        out = out[0] if isinstance(out, (tuple, list)) else out
+    else:  # dense: every expert's slice on every row, weighted (0 = not routed)
+        gate_up = torch.einsum("th,ehkr->ektr", x, self.nk_gate_up)  # [E, 2, T, r]
+        act = F.silu(gate_up[:, 0]) * gate_up[:, 1]  # [E, T, r]
+        out = torch.einsum("etr,erh->eth", act, self.nk_down)  # [E, T, H]
+        out = torch.einsum("eth,te->th", out.float(), aff).to(x.dtype)
+    out = fc.all_reduce(out.reshape(-1, h).to(x.dtype), "sum", torch.distributed.group.WORLD)
+    return out.reshape(b, t, h)

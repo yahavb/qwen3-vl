@@ -14,6 +14,8 @@ def tokens(path):
 
 runs = {os.path.basename(p)[5:-4]: tokens(p) for p in sorted(glob.glob(os.path.join(sys.argv[1], "rung_V*.txt")))}
 ref = runs.get("V3")
+if ref is None and len(sys.argv) > 2:  # a committed eager reference (results/video_v3_eager_tokens.txt)
+    ref = tokens(sys.argv[2])
 for rung, toks in runs.items():
     if toks is None:
         print(f"GATE {rung}: no tokens (rung failed)")

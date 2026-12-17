@@ -71,6 +71,8 @@ spec:
                   V4) FLAGS="--compile --vision eager" ;;
                   V5) FLAGS="--compile --vision compile" ;;
                   # P4 / P5: V4 / V5 under the runtime inspector's system profile (per-NEFF device time, host gaps)
+                  V5N) FLAGS="--compile --vision compile --experts tp_nki" ;;
+                  P5N) FLAGS="--compile --vision compile --experts tp_nki" ;;
                   P4) FLAGS="--compile --vision eager" ;;
                   P5) FLAGS="--compile --vision compile" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
@@ -97,7 +99,7 @@ spec:
               t_mark ""
               echo "════════ RESULTS ════════"
               grep -H "^SUMMARY\|^ANSWER\|^DETERMINISM\|^VISION CHECK\|^RUN CONFIG\|^LOAD" /tmp/results/rung_*.txt 2>/dev/null || true
-              python3 scripts/compare_rungs.py /tmp/results || true
+              python3 scripts/compare_rungs.py /tmp/results results/video_v3_eager_tokens.txt || true
               echo "════════ E2E TIMING ════════"
               python3 scripts/print_step_times.py "$STEP_TIMES" "$(( $(date +%s) - JOB_T0 ))"
               echo "════════ RUN DONE ($GIT_SHA) ════════"

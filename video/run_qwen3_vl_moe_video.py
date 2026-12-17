@@ -31,6 +31,9 @@ p.add_argument("--video-frames", type=int, default=8)
 p.add_argument("--max-new-tokens", type=int, default=256)
 p.add_argument("--compile", action="store_true", help="text decoder torch.compile(backend='neuron', fullgraph=True)")
 p.add_argument("--vision", choices=["eager", "compile"], default="eager")
+p.add_argument("--experts", choices=["ep", "tp_nki"], default="ep",
+               help="with --compile: ep = loaded EP layout, static gather (decode) / dense (prefill); tp_nki = experts "
+                    "re-sharded on the intermediate dim after load, nkilib moe_tkg selective decode")
 args = p.parse_args()
 
 # Process group WITHOUT device_id (transformers passes it -> DeviceMesh split_group(), which the neuron backend lacks).
@@ -47,6 +50,12 @@ model = AutoModelForImageTextToText.from_pretrained(
     experts_implementation="neuron_static" if args.compile else "eager",
 ).eval()
 dev = model.device
+if args.compile and args.experts == "tp_nki":
+    t_rs = time.time()
+    qv.to_tp_experts(model)
+    if rank0:
+        print(f"EXPERTS re-sharded EP -> TP on the intermediate dim in {time.time() - t_rs:.1f}s "
+              f"(gate_up {tuple(model.model.language_model.layers[0].mlp.nk_gate_up.shape)})")
 if rank0:
     print(f"LOAD {time.time() - t_load:.1f}s device={dev} experts={model.config.text_config._experts_implementation} "
           f"tie_word_embeddings={model.config.tie_word_embeddings}")
@@ -110,7 +119,7 @@ if rank0:
     print("ANSWER: " + processor.decode(new[:cut], skip_special_tokens=True).replace("\n", " "))
     print(f"prefill {prompt_len} tokens: TTFT {ttft:.3f}s (vision tower {args.vision}: {vision_times[-1]:.3f}s)")
     print(f"decode {n - 1} tokens in {decode_s:.2f}s ({(n - 1) / decode_s:.2f} tok/s)")
-    print(f"SUMMARY rung compile={args.compile} vision={args.vision}: vision_s={vision_times[-1]:.3f} "
+    print(f"SUMMARY rung compile={args.compile} vision={args.vision} experts={args.experts}: vision_s={vision_times[-1]:.3f} "
           f"ttft_s={ttft:.3f} decode_tok_s={(n - 1) / decode_s:.2f} eos_at={cut}")
     print(f"MAIN_TOKENS: {new}")
 torch.distributed.destroy_process_group()
