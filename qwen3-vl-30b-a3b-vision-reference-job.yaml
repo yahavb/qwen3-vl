@@ -53,6 +53,8 @@ spec:
             - {name: node-cache, mountPath: /cache}
           env:
             - {name: PYTHONUNBUFFERED, value: "1"}
+            # torch auto-loads torch_neuronx, which fails on a pod without Neuron devices
+            - {name: TORCH_DEVICE_BACKEND_AUTOLOAD, value: "0"}
             - {name: HF_HOME, value: "/cache/hf"}
             - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
             - {name: BRANCH, value: "vision"}
