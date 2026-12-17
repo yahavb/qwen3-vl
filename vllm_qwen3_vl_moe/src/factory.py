@@ -124,6 +124,9 @@ class Qwen3VLMoeTextModel(_Qwen3MoeModel):
         super().__init__(config)
         selective = os.environ.get(SELECTIVE_ENV, "0") == "1"
         for layer in self.model.layers:
+            if attn_order.norm_enabled():
+                # plain attribute, not a submodule: the norm stays where the checkpoint mapping loads it
+                object.__setattr__(layer.self_attn, "_input_norm", layer.input_layernorm)
             if real:
                 layer.mlp.real_moe_intermediate_size = real
             _fused_expert_loaders(layer.mlp)
