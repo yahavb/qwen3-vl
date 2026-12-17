@@ -155,8 +155,8 @@ spec:
             - {name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS, value: "3600"}
             # weights and compile caches on the node's disk: a rerun on the same node skips download and compile
             - {name: HF_HOME, value: "/cache/hf"}
-            - {name: VLLM_CACHE_ROOT, value: "/cache/vllm/cache-kmm"}
-            - {name: NKI_COMPILE_CACHE_URL, value: "/cache/vllm/nki-kmm"}
+            - {name: VLLM_CACHE_ROOT, value: "/cache/vllm/cache-kmm-kv"}
+            - {name: NKI_COMPILE_CACHE_URL, value: "/cache/vllm/nki-kmm-kv"}
             - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
             - {name: BRANCH, value: "main"}
             - {name: VLLM_NEURON_REPO, value: "https://github.com/vllm-project/vllm-neuron.git"}
@@ -169,6 +169,7 @@ spec:
             - {name: QWEN3_VL_MOE_SELECTIVE_DECODE, value: "1"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
+            - {name: QWEN3_VL_MOE_KERNEL_KV_UPDATE, value: "1"}
             - {name: MAX_MODEL_LEN, value: "2048"}
             - {name: MAX_NUM_BATCHED_TOKENS, value: "2048"}
             # one request at a time, as the SGLang job
