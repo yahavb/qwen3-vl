@@ -1,0 +1,91 @@
+# Single-core benchmark of the text decode experts kernel (bench/bench_moe_text.py) at the 16-core text shapes, on trn3.
+# One LNC2 core (= one text rank at TP16), no model, no collectives: ~1 min per variant instead of a serving run.
+# VARIANTS = space-separated list of NAME=ENV[,ENV] (ENV "stock" = no swap). A NAME ending in P is device-profiled:
+# its NEFF is captured with neuron-explorer and ingested to parquet (bench/pq_lines.py prints the per-line breakdown).
+#
+#   kubectl delete job q3vl-sglang-kmm-bench --ignore-not-found
+#   kubectl apply -f qwen3-vl-30b-a3b-moe-bench-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: q3vl-sglang-kmm-bench
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: q3vl-sglang-kmm-bench
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+      resourceClaims:
+        - name: neuron
+          resourceClaimTemplateName: m-lnc2
+      containers:
+        - name: bench
+          image: public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.0-ubuntu26.04
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              set -euo pipefail
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              GIT_SHA=$(git rev-parse HEAD)
+              echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $GIT_SHA — $(git log -1 --pretty=%s)"
+              python3 -m pip install -q duckdb >/dev/null 2>&1 || true
+              # the NKI trace cache does not key on env: an env kernel swap would reuse another variant's trace
+              export NKI_ENABLE_TRACE_CACHE=0
+              CODE_HASH=$(cat bench/*.py | sha1sum | cut -c1-10)
+              for V in $VARIANTS; do
+                NAME=${V%%=*}; ENVS=${V#*=}; KENV=""
+                [ "$ENVS" != "stock" ] && KENV=$(echo "$ENVS" | tr ',' '\n' | sed 's/$/=1/' | tr '\n' ' ')
+                CC=/cache/bench/cc/$CODE_HASH/$(echo "$ENVS" | tr -c 'A-Za-z0-9\n' '_')
+                export TORCH_NEURONX_NEFF_CACHE_DIR=$CC/neff TORCH_NEURONX_HLO_CACHE_DIR=$CC/hlo NKI_COMPILE_CACHE_URL=$CC/nki NEURON_COMPILE_CACHE_URL=$CC/neuron
+                mkdir -p "$TORCH_NEURONX_NEFF_CACHE_DIR" "$TORCH_NEURONX_HLO_CACHE_DIR" "$NKI_COMPILE_CACHE_URL" "$NEURON_COMPILE_CACHE_URL"
+                echo "════════ VARIANT $NAME env: ${KENV:-stock} ════════"
+                T0=$(date +%s)
+                env $KENV python3 bench/bench_moe_text.py $BENCH_ARGS 2>&1 | tee "/tmp/bench_$NAME.txt" | grep -E "^BENCH|Error|NCC_|assert" \
+                  || echo "████ VARIANT $NAME FAILED ████"
+                grep -E "^KMM" "/tmp/bench_$NAME.txt" | sort | uniq -c || true
+                if [ "${NAME: -1}" = "P" ]; then
+                  PD=/cache/bench/profiles/${NAME}_$(date +%Y%m%d-%H%M%S); mkdir -p "$PD"
+                  NEFF=$(find "$TORCH_NEURONX_NEFF_CACHE_DIR" -name '*.neff' -newermt "@$T0" -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+                  [ -z "$NEFF" ] && NEFF=$(find "$TORCH_NEURONX_NEFF_CACHE_DIR" -name '*.neff' -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+                  echo "BENCH PROFILE dir $PD neff $NEFF"
+                  cp "$NEFF" "$PD/bench.neff"
+                  ( cd "$PD" && timeout 1200 neuron-explorer capture -n bench.neff -s bench.ntff --profile-nth-exec=2 > capture.log 2>&1 ) || tail -5 "$PD/capture.log"
+                  mkdir -p "$PD/sess" && ln -sf "$PD/bench.neff" "$PD/sess/bench.neff" && ln -sf "$PD/bench.ntff" "$PD/sess/bench.ntff"
+                  timeout 1800 neuron-explorer view -d "$PD/sess" --output-format parquet --output-file "$PD/pq" > "$PD/view.log" 2>&1 &
+                  VP=$!
+                  while kill -0 $VP 2>/dev/null; do grep -q "ctrl-c to exit" "$PD/view.log" && break; sleep 5; done
+                  kill $VP 2>/dev/null || true
+                  R=$(ls -d "$PD"/pq/*/ 2>/dev/null | head -1)
+                  [ -n "$R" ] && python3 bench/pq_lines.py "${R%/}" || echo "BENCH PROFILE no parquet"
+                fi
+              done
+              echo "════════ RUN DONE ($GIT_SHA) ════════"
+              [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
+          resources:
+            claims:
+              - name: neuron
+            requests: {cpu: 8, memory: 64Gi, ephemeral-storage: 20Gi}
+            limits: {cpu: 16, memory: 128Gi, ephemeral-storage: 40Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache}
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: NEURON_RT_LOG_LEVEL, value: "ERROR"}
+            - {name: NEURON_CC_FLAGS, value: "--model-type=transformer"}
+            - {name: NEURON_LOGICAL_NC_CONFIG, value: "2"}
+            - {name: NEURON_RT_VISIBLE_CORES, value: "0"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "exp-gateup-bench"}
+            - {name: BENCH_ARGS, value: "--layers 48 --iters 50 --inter 48"}
+            - {name: VARIANTS, value: "stock=stock fused=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP fusedP=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP"}
+            - {name: KEEP_ALIVE_S, value: "0"}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
