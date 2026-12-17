@@ -74,7 +74,7 @@ spec:
 
               mkdir -p /tmp/results
               for RUNG in $RUNGS; do
-                ABL=""; KENV=""
+                ABL=""; KENV=""; BENCH="video/bench_moe_tkg.py"
                 case "$RUNG" in
                   V3) FLAGS="" ;;
                   V4) FLAGS="--compile --vision eager" ;;
@@ -125,6 +125,9 @@ spec:
                   P5) FLAGS="--compile --vision compile" ;;
                   # B*: single-core moe_tkg benchmark (video/bench_moe_tkg.py), no model; BKP / BDP under the device profile
                   BK|BKP) FLAGS="" ;;
+                  # BA*: single-core decode attention bench (scripts/bench_attn_tkg.py): the model's torch math / nkilib attention_block_tkg
+                  BAT|BATP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path torch" ;;
+                  BAN|BANP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki" ;;
                   BD|BDP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
                 esac
@@ -154,7 +157,7 @@ spec:
                   BPROF=""
                   [ "${RUNG: -1}" = "P" ] && { BPROF=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$BPROF"; }
                   T0_B=$(date +%s)
-                  env $KENV python3 video/bench_moe_tkg.py 2>&1 | tee "/tmp/results/rung_$RUNG.txt" | grep -E "^BENCH|Error|NCC_" \
+                  env $KENV python3 $BENCH 2>&1 | tee "/tmp/results/rung_$RUNG.txt" | grep -E "^BENCH|Error|NCC_" \
                     || echo "████ RUNG $RUNG FAILED ████"
                   grep -E "^KMM" "/tmp/results/rung_$RUNG.txt" | sort | uniq -c || true
                   if [ -n "$BPROF" ]; then
