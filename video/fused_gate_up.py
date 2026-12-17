@@ -125,13 +125,17 @@ def noswap_down_accumulate(act, down_w, acc, dims, sbm):
     tiles = act if isinstance(act, list) else [(act, 0)]
     Hs, n = dims.H_per_shard, dims._psum_fmax
     off = dims.H1_offset * dims.H0
+    w_tiles = []
     for ti, (a_t, i_start) in enumerate(tiles):
         rows = a_t.shape[0]
         w_sb = sbm.alloc_stack((rows, Hs), dtype=down_w.dtype, name=f"fdn_w{ti}", buffer=nl.sbuf)
         nisa.dma_copy(dst=w_sb, src=down_w.slice(dim=0, start=i_start, end=i_start + rows).slice(dim=1, start=off, end=off + Hs),
                       dge_mode=nisa.dge_mode.hwdge)
-        for c in range(len(acc)):
-            size = min(n, Hs - c * n)
+        w_tiles.append(w_sb)
+    # bank outer, I tile inner: each PSUM bank's accumulation stays contiguous (NCC_ISCH714 with tile outer)
+    for c in range(len(acc)):
+        size = min(n, Hs - c * n)
+        for (a_t, _), w_sb in zip(tiles, w_tiles):
             nisa.nc_matmul(acc[c][0:1, 0:size], a_t, w_sb.slice(dim=1, start=c * n, end=c * n + size))
 
 
