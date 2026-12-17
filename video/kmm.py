@@ -50,13 +50,26 @@ def column_tiled_gate_up():
     from nkilib.core.moe.moe_tkg import mlp_tkg_gate_up_projection as gate_up_mod
 
     real_dge = gate_up_mod._DGE_MODE_NONE
+    # video branch: markers from INSIDE the two gate/up paths, so the log proves which one was traced
+    real_col, real_swap = gate_up_mod.run_gate_up_projection_non_lhs_rhs_swap, gate_up_mod.run_gate_up_projection_lhs_rhs_swap
+
+    def col(*a, **k):
+        print("KMM column tiling: non-swap (column-tiled) gate/up path traced", file=sys.stderr, flush=True)
+        return real_col(*a, **k)
+
+    def swap(*a, **k):
+        print("KMM column tiling: swap gate/up path traced (patch NOT effective)", file=sys.stderr, flush=True)
+        return real_swap(*a, **k)
+
     moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = ColumnTiledParams, gate_up
     gate_up_mod._DGE_MODE_NONE = nisa.dge_mode.hwdge
+    gate_up_mod.run_gate_up_projection_non_lhs_rhs_swap, gate_up_mod.run_gate_up_projection_lhs_rhs_swap = col, swap
     try:
         yield
     finally:
         moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = real_params, real_gate_up
         gate_up_mod._DGE_MODE_NONE = real_dge
+        gate_up_mod.run_gate_up_projection_non_lhs_rhs_swap, gate_up_mod.run_gate_up_projection_lhs_rhs_swap = real_col, real_swap
 
 
 FUSED_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
