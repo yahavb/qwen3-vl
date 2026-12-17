@@ -35,6 +35,9 @@ p.add_argument("--experts", choices=["ep", "tp_nki", "tp_fused"], default="ep",
                help="with --compile: ep = loaded EP layout, static gather (decode) / dense (prefill); tp_nki = experts "
                     "re-sharded on the intermediate dim after load, nkilib moe_tkg selective decode; tp_fused = tp_nki with "
                     "the decode's post-attention norm + router + experts in one nkilib moe_block_tkg call")
+p.add_argument("--attn", choices=["hf", "tkg"], default="hf",
+               help="decode attention: hf = HF's module math (compiled); tkg = nkilib attention_block_tkg, one fused kernel "
+                    "with the K/V cache write inside (prefill stays HF)")
 p.add_argument("--text-layers", type=int, default=0,
                help="load only the first N decoder layers (profiling: same per-layer graph, room for profiler buffers; "
                     "the answer is then meaningless)")
@@ -86,6 +89,13 @@ if args.compile and args.experts in ("tp_nki", "tp_fused"):
     if rank0:
         print(f"EXPERTS re-sharded EP -> TP on the intermediate dim in {time.time() - t_rs:.1f}s "
               f"(gate_up {tuple(model.model.language_model.layers[0].mlp.nk_gate_up.shape)})")
+if args.compile and args.attn == "tkg":
+    qv.to_tkg_attention(model)
+    with torch.inference_mode():
+        for i, c_out, c_k, c_v in qv.check_tkg_attention(model, 1020, 890):
+            if rank0:
+                print(f"ATTN CHECK layer {i}: attention_block_tkg vs HF math out cosine={c_out:.6f} "
+                      f"K row cosine={c_k:.6f} V row cosine={c_v:.6f}")
 if rank0:
     print(f"LOAD {time.time() - t_load:.1f}s device={dev} experts={model.config.text_config._experts_implementation} "
           f"tie_word_embeddings={model.config.tie_word_embeddings}")
@@ -149,7 +159,7 @@ if rank0:
     print("ANSWER: " + processor.decode(new[:cut], skip_special_tokens=True).replace("\n", " "))
     print(f"prefill {prompt_len} tokens: TTFT {ttft:.3f}s (vision tower {args.vision}: {vision_times[-1]:.3f}s)")
     print(f"decode {n - 1} tokens in {decode_s:.2f}s ({(n - 1) / decode_s:.2f} tok/s)")
-    print(f"SUMMARY rung compile={args.compile} vision={args.vision} experts={args.experts}: vision_s={vision_times[-1]:.3f} "
+    print(f"SUMMARY rung compile={args.compile} vision={args.vision} experts={args.experts} attn={args.attn}: vision_s={vision_times[-1]:.3f} "
           f"ttft_s={ttft:.3f} decode_tok_s={(n - 1) / decode_s:.2f} eos_at={cut}")
     print(f"MAIN_TOKENS: {new}")
     print(f"MARGINS: {[round(m, 3) for m in margins]}")

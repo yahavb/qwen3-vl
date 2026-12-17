@@ -110,6 +110,9 @@ spec:
                   BXG2B3) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_G=2 QV_BX_BUFS=3" ;;
                   BXN1) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_LOADS_ONLY=1 QV_BX_BUFS=1" ;;
                   V5X) FLAGS="--compile --vision compile --experts tp_nki"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
+                  # V5XA / A24XA: V5X / A24X with the decode attention as one nkilib attention_block_tkg call per layer
+                  V5XA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
+                  A24XA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
                   # D5N: P5N with the device profile (what runs inside each graph), 4 new tokens; 24 of 48 decoder layers, as the
                   # full model leaves no HBM for the profiler buffers (30.1 of ~35 GB used, profiler wants 2.4 GB a core)
                   D5N) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24" ;;

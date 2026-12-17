@@ -454,3 +454,117 @@ def check_nki_experts(model, n_layers=3, rows=1):
         res.append((i, (a - b).abs().max().item(), b.abs().max().item(),
                     F.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()))
     return res
+
+
+# ---------------------------------------------------------------- decode attention: nkilib attention_block_tkg
+# One fused kernel per layer for the decode token (the text track's vLLM decode path): QKV projection, q/k RMSNorm,
+# RoPE, attention over the StaticCache (flat KV [1, kv_heads, S_max, d], the prior mask built in-kernel from the
+# text position), the new K/V row written into the cache inside the kernel, O projection. The prefill keeps HF's path.
+
+
+def _attn_tkg(X, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out, eps, scale):
+    from nkilib.core.utils.common_types import QuantizationType
+    from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
+
+    return attention_block_tkg(
+        X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=False, rmsnorm_X_eps=None, rmsnorm_X_gamma=None,
+        W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
+        input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=eps,
+        rmsnorm_QK_pre_rope_W_Q=g_q, rmsnorm_QK_pre_rope_W_K=g_k, cos=cos, sin=sin, rope_contiguous_layout=True,
+        rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=eps, rmsnorm_QK_post_rope_W_Q=None,
+        rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False, active_blocks_table=None, K_cache=K_cache,
+        V_cache=V_cache, attention_mask=mask, sink=None, update_cache=True, kv_cache_update_idx=idx,
+        W_out=W_out, bias_out=None, quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None,
+        input_dequant_scale_out=None, transposed_out=False, out_in_sb=False, softmax_scale=scale, pos_ids=pos_ids)
+
+
+def _attn_tkg_kernel():
+    if "attn" not in _NKI:
+        import nki
+        from torch_neuronx.nki_hop import wrap_nki
+
+        _NKI["attn"] = wrap_nki(nki.jit(_attn_tkg))[int(_os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
+    return _NKI["attn"]
+
+
+def _local(w):
+    return w.to_local() if hasattr(w, "to_local") else w
+
+
+def to_tkg_attention(model):
+    """Pack each layer's local q/k/v weights into W_qkv [H, d*(q+2kv)] and o_proj into W_out [q*d, H]; patch forward."""
+    for layer in model.model.language_model.layers:
+        a = layer.self_attn
+        a.nk_wqkv = torch.cat([_local(a.q_proj.weight).t(), _local(a.k_proj.weight).t(), _local(a.v_proj.weight).t()],
+                              dim=1).contiguous()
+        a.nk_wout = _local(a.o_proj.weight).t().contiguous()
+        a.nk_gq = a.q_norm.weight.view(1, -1)
+        a.nk_gk = a.k_norm.weight.view(1, -1)
+        a.nk_heads = _local(a.q_proj.weight).shape[0] // a.head_dim
+        a.nk_mask = torch.ones(1, 1, a.nk_heads, 1, device=a.nk_wqkv.device)  # the active-only part of the mask
+        a._hf_forward = a.forward
+        a.forward = _tkg_attention_forward.__get__(a)
+
+
+def _attn_tkg_local(self, hidden_states, cos, sin, text_pos, k_cache, v_cache):
+    """This rank's partial attention output [1, 1, H] (before the all-reduce); writes K/V at text_pos in place."""
+    half = self.head_dim // 2
+    cos_k = cos[..., :half].reshape(1, 1, half).permute(2, 0, 1).contiguous().to(hidden_states.dtype)
+    sin_k = sin[..., :half].reshape(1, 1, half).permute(2, 0, 1).contiguous().to(hidden_states.dtype)
+    pos = text_pos.reshape(1, 1)
+    out = _attn_tkg_kernel()(hidden_states.reshape(1, 1, -1), self.nk_wqkv, self.nk_gq, self.nk_gk, cos_k, sin_k,
+                             k_cache, v_cache, self.nk_mask, pos.to(torch.float32), pos.to(torch.uint32),
+                             self.nk_wout, self.q_norm.variance_epsilon, self.scaling)
+    out = out[0] if isinstance(out, (tuple, list)) else out
+    return out.reshape(1, 1, -1)
+
+
+def _tkg_attention_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+    from torch.distributed import _functional_collectives as fc
+
+    text_pos = kwargs.get("position_ids")
+    if not (_is_decode(hidden_states.reshape(-1, hidden_states.shape[-1])) and cache is not None
+            and text_pos is not None and hidden_states.shape[1] == 1):
+        return self._hf_forward(hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
+    layer = cache.layers[self.layer_idx]
+    cos, sin = position_embeddings
+    out = _attn_tkg_local(self, hidden_states, cos, sin, text_pos, layer.keys, layer.values)
+    out = fc.all_reduce(out.reshape(1, -1).contiguous(), "sum", torch.distributed.group.WORLD)
+    return out.reshape(hidden_states.shape), None
+
+
+def check_tkg_attention(model, max_len, pos, n_layers=3):
+    """Kernel vs HF math per layer (this rank's partial, random x and random cache, rope at pos + 37):
+    (layer, out cosine, K row cosine, V row cosine)."""
+    from transformers.models.qwen3_vl_moe import modeling_qwen3_vl_moe as m
+
+    torch.manual_seed(0)
+    lm = model.model.language_model
+    res = []
+    for i, layer in enumerate(lm.layers[:n_layers]):
+        a = layer.self_attn
+        dev, dt = a.nk_wqkv.device, a.nk_wqkv.dtype
+        kvh = _local(a.k_proj.weight).shape[0] // a.head_dim
+        x = torch.randn(1, 1, a.nk_wqkv.shape[0]).to(dt).to(dev)
+        kc = torch.randn(1, kvh, max_len, a.head_dim).to(dt).to(dev)
+        vc = torch.randn(1, kvh, max_len, a.head_dim).to(dt).to(dev)
+        k0, v0 = kc.clone(), vc.clone()
+        p3 = torch.full((3, 1, 1), pos + 37, device=dev)
+        cos, sin = lm.rotary_emb(x, p3)
+        tp = torch.tensor([[pos]], device=dev)
+        o = _attn_tkg_local(a, x, cos, sin, tp, kc, vc).float().cpu()
+        # reference: HF's own modules on the same input
+        shp = (1, 1, -1, a.head_dim)
+        q = a.q_norm(F.linear(x, _local(a.q_proj.weight)).view(shp)).transpose(1, 2)
+        k = a.k_norm(F.linear(x, _local(a.k_proj.weight)).view(shp)).transpose(1, 2)
+        v = F.linear(x, _local(a.v_proj.weight)).view(shp).transpose(1, 2)
+        q, k = m.apply_rotary_pos_emb(q, k, cos, sin)
+        k0[:, :, pos], v0[:, :, pos] = k[:, :, 0], v[:, :, 0]
+        grp = q.shape[1] // kvh
+        K = k0[:, :, : pos + 1].float().repeat_interleave(grp, 1)
+        V = v0[:, :, : pos + 1].float().repeat_interleave(grp, 1)
+        att = (q.float() @ K.transpose(-1, -2) * a.scaling).softmax(-1) @ V  # [1, q, 1, d]
+        ref = (att.transpose(1, 2).reshape(1, -1).to(dt) @ a.nk_wout).float().cpu()
+        cs = lambda u, w: F.cosine_similarity(u.flatten().float().cpu(), w.flatten().float().cpu(), dim=0).item()  # noqa
+        res.append((i, cs(o, ref), cs(kc[:, :, pos], k[:, :, 0]), cs(vc[:, :, pos], v[:, :, 0])))
+    return res
