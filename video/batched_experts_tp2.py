@@ -1,7 +1,7 @@
 """All K routed experts of one decode token in one pass, for a per-rank intermediate I > 64 (TP2: I = 384).
 
 Generalizes the text track's batched_experts_t1 (sglang-neuron q3vl-batched 3619c34, which needs 2I <= 128):
-- loads: one hwdge DMA per expert for its gate/up, [H0, H1_shard, 2, I] (h = h0 * H1_shard + h1), so each partition
+- loads (per group of G experts, double-buffered): one hwdge DMA per expert for its gate/up, [H0, H1_shard, 2, I] (h = h0 * H1_shard + h1), so each partition
   reads H1_shard consecutive H rows of [H, 2, I] in one contiguous run (8 x 2I x 2 B = 12 KB here, against the
   768-byte packets of nkilib's per-tile loads); down rows in 128-row I tiles [128, H_per_shard]; all issued first
 - gate/up: the token's H tile stationary (one LDWEIGHTS per H tile reused by every expert of a group), each expert's
@@ -38,29 +38,46 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
         return nl.ndarray(shape, dtype=nl.float32, buffer=nl.psum, name=f"{prefix}{name}",
                           address=None if auto else (0, bank * n * 4))
 
-    # every load in flight before any compute
-    off = dims.H1_offset * H0
-    gu_w, dn_w = [], []
-    for k in range(K):
-        off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
-        g_view = gate_up_all.select(dim=0, index=off_k).slice(dim=0, start=off, end=off + Hs).reshape_dim(
-            dim=0, shape=(H0, H1s))
-        g_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_all.dtype, name=f"bx_gu_{k}", buffer=nl.sbuf)
-        nisa.dma_copy(dst=g_sb, src=g_view, dge_mode=nisa.dge_mode.hwdge)
-        gu_w.append(g_sb.flatten_dims(2, 3))  # [H0, H1s, 2I]
-        tiles = []
-        for t in range(nI):
-            rows = min(P0, I - t * P0)
-            d_sb = sbm.alloc_stack((rows, Hs), dtype=down_all.dtype, name=f"bx_dn_{k}_{t}", buffer=nl.sbuf)
-            nisa.dma_copy(dst=d_sb, src=down_all.select(dim=0, index=off_k).slice(dim=0, start=t * P0, end=t * P0 + rows)
-                          .slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
-            tiles.append(d_sb)
-        dn_w.append(tiles)
+    # weights load per group of G experts into one of n_buf buffer sets (all K at once overflows SBUF: 8 x 18 KB a
+    # partition); with 2 sets the next group's loads overlap this group's compute
+    import os as _os
 
+    n_buf = int(_os.environ.get("QV_BX_BUFS", "2"))
+    off = dims.H1_offset * H0
+    bufs = []
+    for s_i in range(n_buf):
+        sets = []
+        for e in range(G):
+            g_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_all.dtype, name=f"bx_gu_{s_i}_{e}", buffer=nl.sbuf)
+            d_tiles = [sbm.alloc_stack((min(P0, I - t * P0), Hs), dtype=down_all.dtype, name=f"bx_dn_{s_i}_{e}_{t}",
+                                       buffer=nl.sbuf) for t in range(nI)]
+            sets.append((g_sb, d_tiles))
+        bufs.append(sets)
+    gu_w, dn_w = [None] * K, [None] * K
+
+    def load(k0):
+        sets = bufs[(k0 // G) % n_buf]
+        for e in range(min(G, K - k0)):
+            k = k0 + e
+            off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
+            g_sb, d_tiles = sets[e]
+            g_view = gate_up_all.select(dim=0, index=off_k).slice(dim=0, start=off, end=off + Hs).reshape_dim(
+                dim=0, shape=(H0, H1s))
+            nisa.dma_copy(dst=g_sb, src=g_view, dge_mode=nisa.dge_mode.hwdge)
+            gu_w[k] = g_sb.flatten_dims(2, 3)  # [H0, H1s, 2I]
+            for t, d_sb in enumerate(d_tiles):
+                rows = min(P0, I - t * P0)
+                nisa.dma_copy(dst=d_sb, src=down_all.select(dim=0, index=off_k).slice(dim=0, start=t * P0, end=t * P0 + rows)
+                              .slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
+            dn_w[k] = d_tiles
+
+    load(0)
     h1_dim = dims.hidden_layout.get_h1_dim()
     first_down = True
     for k0 in range(0, K, G):
         g = min(G, K - k0)
+        if n_buf > 1 and k0 + G < K:
+            load(k0 + G)
         gu_ps = [psum((P0, n), b, f"bx_gu_ps{k0}_{b}") for b in range(div_ceil(g * W, n))]
         # gate/up: [1, g * 2I]; expert e's columns [e * W, (e + 1) * W) cut at bank boundaries
         pieces = []
@@ -119,3 +136,5 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
                                    dn_w[k0 + e][t].slice(dim=1, start=c * n, end=c * n + size),
                                    accumulate=not first_down)
                 first_down = False
+        if n_buf == 1 and k0 + G < K:
+            load(k0 + G)
