@@ -100,3 +100,11 @@ class Qwen3VLMoeForConditionalGeneration(_Qwen3MoeFactory):
                 cache_dtype=vllm_config.cache_config.cache_dtype,
             )
         return Qwen3VLMoeTextModel.from_configs(text, neuron_config)
+
+    @classmethod
+    def from_configs(cls, hf_config=None, neuron_config=None, *, text_neuron_config=None,
+                     encoder_neuron_config=None):
+        """Both runner call forms: (hf_config, neuron_config), and the multimodal one the runner uses when the
+        checkpoint has a vision config (hf_config=, text_neuron_config=, encoder_neuron_config=). The encoder config
+        is unused: this model has no vision tower."""
+        return cls._select_implementation(hf_config, neuron_config if neuron_config is not None else text_neuron_config)
