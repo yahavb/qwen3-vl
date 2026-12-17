@@ -130,6 +130,74 @@ def attention_batch_sharded():
               f"{sorted(set(calls))}", flush=True)
 
 
+def act_trim_enabled() -> bool:
+    """QV_ATTN_ACT_TRIM=1: the kernel's RMSNorms (the in-kernel input norm via nkilib rmsnorm_tkg, the Q/K norm in
+    attention_block_tkg) compute square and rsqrt without the Scalar engine's activation table.
+
+    Why: every switch of the Scalar activation function loads a table, ~1.3 us each; the chained single-core attention
+    profile shows 2 loads a call (rsqrt for the norms, exp for softmax) on the critical path. With the norms off the
+    table only exp is left. Same approach as the text track (sglang-neuron q3vl-acttrim 609a2ca).
+
+    How: while the kernel traces, `nisa` in those two modules is a proxy whose activation() keeps every function but
+    square and rsqrt. square -> a Vector multiply x*x; rsqrt(data*scale + bias) -> one Vector tensor_scalar
+    (multiply, add) and one GpSimd rsqrt (the ALU rsqrt is GpSimd-only, SBUF-only)."""
+    return os.environ.get("QV_ATTN_ACT_TRIM", "0") == "1"
+
+
+class _NisaActTrim:
+    def __init__(self, nisa, nl, tag):
+        self._nisa, self._nl, self._tag, self.calls = nisa, nl, tag, {"square": 0, "rsqrt": 0}
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def activation(self, *args, **kwargs):
+        nisa, nl = self._nisa, self._nl
+        names = ("dst", "op", "data", "bias", "scale")
+        b = dict(zip(names, args))
+        b.update(kwargs)
+        op, dst, data = b.get("op"), b.get("dst"), b.get("data")
+        scale, bias = b.get("scale", 1.0), b.get("bias")
+        if set(b) - set(names) or dst is None or data is None:
+            return nisa.activation(*args, **kwargs)
+        if op is nl.square and bias is None and scale in (None, 1.0):
+            self.calls["square"] += 1
+            return nisa.tensor_tensor(dst, data, data, nl.multiply)
+        if op is nl.rsqrt and isinstance(scale, (int, float)) and getattr(dst, "buffer", None) == nl.sbuf:
+            self.calls["rsqrt"] += 1
+            if bias is None:
+                nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale),
+                                   engine=nisa.engine.vector)
+            else:
+                nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale), op1=nl.add,
+                                   operand1=bias, engine=nisa.engine.vector)
+            return nisa.tensor_scalar(dst=dst, data=dst, op0=nl.rsqrt, operand0=None, engine=nisa.engine.gpsimd)
+        return nisa.activation(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def act_table_trim():
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+
+    mods = [importlib.import_module(m) for m in ("nkilib.core.subkernels.rmsnorm_tkg",
+                                                  "nkilib.experimental.transformer.attention_block_tkg")]
+    saved = {m: m.nisa for m in mods}
+    proxies = {m: _NisaActTrim(nisa, nl, m.__name__.rsplit(".", 1)[-1]) for m in mods}
+    for m, p in proxies.items():
+        m.nisa = p
+    try:
+        yield
+    finally:
+        for m, n in saved.items():
+            m.nisa = n
+        print("ATTN ACT TRIM traced: " + ", ".join(
+            f"{p._tag} square->vector {p.calls['square']}x rsqrt->vector+gpsimd {p.calls['rsqrt']}x"
+            for p in proxies.values()), flush=True)
+
+
 def maybe():
     import qkv_isplit  # QV_ATTN_QKV_ISPLIT=1: the QKV work split across the 2 cores by column
 
@@ -142,4 +210,6 @@ def maybe():
         stack.enter_context(qkv_i_column_tiling())
     if enabled():
         stack.enter_context(hwdge_weight_loads())
+    if act_trim_enabled():
+        stack.enter_context(act_table_trim())
     return stack
