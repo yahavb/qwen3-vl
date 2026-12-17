@@ -99,15 +99,19 @@ def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=No
 def down_psum_banks(dims, sbm, name):
     """The [1, H_per_shard] fp32 PSUM accumulator for one token's down projection (summed over its K experts)."""
     n = dims._psum_fmax
+    nb = (dims.H_per_shard + n - 1) // n
+    # video branch: the top PSUM banks; at I = 384 a rank the swap-mode gate/up uses 2 banks per 128-row I tile
+    # (banks 0..5), which overlapped the old fixed banks 4.. (NCC_ISCH714, accumulation group interleaving)
+    first = dims._psum_bmax - nb
     banks = []
-    for c in range((dims.H_per_shard + n - 1) // n):
+    for c in range(nb):
         banks.append(
             nl.ndarray(
                 (dims._pmax, n),
                 dtype=nl.float32,
                 buffer=nl.psum,
                 name=f"{name}_{c}",
-                address=None if sbm.is_auto_alloc() else (0, (4 + c) * n * 4),
+                address=None if sbm.is_auto_alloc() else (0, (first + c) * n * 4),
             )
         )
     return banks
@@ -153,7 +157,7 @@ def noswap_down_store(acc, out_view, dims, sbm):
         dtype=nl.float32,
         buffer=nl.psum,
         name=f"{sbm.get_name_prefix()}fdn_tp",
-        address=None if sbm.is_auto_alloc() else (0, 6 * n * 4),
+        address=None if sbm.is_auto_alloc() else (0, 0),  # bank 0: the expert loop's gate/up is done by now
     )
     stage_v = stage.reshape_dim(dim=1, shape=(H0, H1s))
     for h1 in range(H1s):
