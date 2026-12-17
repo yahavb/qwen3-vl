@@ -99,6 +99,9 @@ spec:
                   A24K) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; ABL=no_kernel ;;
                   P4) FLAGS="--compile --vision eager" ;;
                   P5) FLAGS="--compile --vision compile" ;;
+                  # B*: single-core moe_tkg benchmark (video/bench_moe_tkg.py), no model; BKP / BDP under the device profile
+                  BK|BKP) FLAGS="" ;;
+                  BD|BDP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
                 esac
                 t_mark "rung $RUNG (load + compile + warmup + timed)"
@@ -120,6 +123,25 @@ spec:
                 export TORCH_NEURONX_NEFF_CACHE_DIR=$CC/neff TORCH_NEURONX_HLO_CACHE_DIR=$CC/hlo NKI_COMPILE_CACHE_URL=$CC/nki NEURON_COMPILE_CACHE_URL=$CC/neuron
                 mkdir -p "$TORCH_NEURONX_NEFF_CACHE_DIR" "$TORCH_NEURONX_HLO_CACHE_DIR" "$NKI_COMPILE_CACHE_URL" "$NEURON_COMPILE_CACHE_URL"
                 echo "RUNG CACHE $CC ($(find $CC -maxdepth 2 -type f | wc -l) top files) env: ${KENV:-none}"
+                if [ "${RUNG:0:1}" = "B" ]; then
+                  BPROF=""
+                  if [ "${RUNG: -1}" = "P" ]; then
+                    BPROF=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$BPROF"
+                    BPROF_ENV="NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=0 NEURON_RT_INSPECT_DEVICE_PROFILE=1 NEURON_RT_INSPECT_OUTPUT_DIR=$BPROF"
+                  fi
+                  env ${BPROF:+$BPROF_ENV} $KENV python3 video/bench_moe_tkg.py \
+                    ${BPROF:+--iters 2} 2>&1 | tee "/tmp/results/rung_$RUNG.txt" | grep -E "^BENCH|Error|NCC_" || echo "████ RUNG $RUNG FAILED ████"
+                  if [ -n "$BPROF" ]; then
+                    NTFF=$(find "$BPROF" -name '*.ntff' -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+                    STEM=$(basename "$NTFF" .ntff); NEFF=$(find "$(dirname "$NTFF")" -name "neff_${STEM}.neff" | head -1)
+                    echo "BENCH PROFILE $(find "$BPROF" -name '*.ntff' | wc -l) ntff; largest $NTFF ($(stat -c %s "$NTFF" 2>/dev/null) B) neff $NEFF"
+                    if [ -n "$NEFF" ]; then
+                      neuron-explorer view -n "$NEFF" -s "$NTFF" --output-format summary-json > "$BPROF/summary.json" 2> "$BPROF/view.log" || tail -3 "$BPROF/view.log"
+                      python3 scripts/bench_summary.py "$BPROF/summary.json" || true
+                    fi
+                  fi
+                  echo "████ RUNG $RUNG DONE ████"; continue
+                fi
                 env $PROF_ENV $KENV QV_ABLATE="$ABL" torchrun --nproc_per_node="$TP_DEGREE" --master_port=29500 \
                   video/run_qwen3_vl_moe_video.py $FLAGS --video "$VIDEO" --video-frames "$VIDEO_FRAMES" \
                   --max-new-tokens "$RUNG_TOKENS" 2>&1 | tee "/tmp/results/rung_$RUNG.txt" \
