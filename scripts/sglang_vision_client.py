@@ -96,17 +96,34 @@ def first_difference(a: str, b: str):
     return (None if len(wa) == len(wb) else min(len(wa), len(wb))), None, None
 
 
+def flush_cache():
+    """SGLang's /flush_cache (the radix tree and the vision cache's keys go with it): the next request prefills its
+    whole prompt, as the first one did."""
+    with urllib.request.urlopen(urllib.request.Request(f"{args.url}/flush_cache", data=b"", method="POST"),
+                                timeout=60) as r:
+        r.read()
+
+
 def gate():
+    """--runs cold runs, the prefix cache flushed before each, so each run is the same computation: identical answers
+    are the determinism check. Then one run on the cached prefix, a different computation (its last tokens prefill in
+    a smaller chunk), whose agreement with the cold answer is reported and not gated: it may differ at a near-tie."""
     print(f"IMAGE {vision_prompt.IMAGE} sha256={vision_prompt.image_sha256()}")
     runs = []
     for i in range(args.runs):
+        flush_cache()
         r = ask(args.max_tokens or 128)
         runs.append(r)
-        print(f"TIMING {args.label} gate{i + 1}: prompt_tokens={r['prompt_tokens']} completion_tokens="
+        print(f"TIMING {args.label} gate{i + 1} (cold): prompt_tokens={r['prompt_tokens']} completion_tokens="
               f"{r['completion_tokens']} ttft_s={r['ttft_s']:.3f} decode_tok_s={r['decode_tok_s']:.2f}")
     print(f"   answer: {runs[0]['answer']!r}")
     same = len({r["answer"] for r in runs}) == 1
-    print(f"GATE greedy repeat over {len(runs)} runs: {'PASS (identical)' if same else 'FAIL (answers differ)'}")
+    print(f"GATE greedy repeat over {len(runs)} cold runs: {'PASS (identical)' if same else 'FAIL (answers differ)'}")
+    cached = ask(args.max_tokens or 128)
+    print(f"TIMING {args.label} gate cached prefix: ttft_s={cached['ttft_s']:.3f}")
+    idx, x, y = first_difference(runs[0]["answer"], cached["answer"])
+    print("GATE INFO cached prefix vs cold: " + ("identical" if idx is None else
+                                                 f"differ at word {idx}: cold {x!r}, cached {y!r}"))
     ok = same
     if args.reference:
         ref = json.load(open(args.reference))
