@@ -324,21 +324,40 @@ def _selective_kernel():
     return _NKI["moe"]
 
 
+def _moe_local(self, x, use_nki):
+    """This rank's TP partial of the MoE block on x [T, H] (before the all-reduce)."""
+    _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
+    n_exp = self.nk_gate_up.shape[0]
+    aff = torch.zeros(x.shape[0], n_exp, dtype=torch.float32, device=x.device).scatter(1, index, weights.float())
+    if use_nki:
+        out = _selective_kernel()(x, self.nk_gate_up, self.nk_down, aff, index.to(torch.int32))
+        return (out[0] if isinstance(out, (tuple, list)) else out).to(x.dtype)
+    # dense: every expert's slice on every row, weighted (0 = not routed)
+    gate_up = torch.einsum("th,ehkr->ektr", x, self.nk_gate_up)  # [E, 2, T, r]
+    act = F.silu(gate_up[:, 0]) * gate_up[:, 1]  # [E, T, r]
+    out = torch.einsum("etr,erh->eth", act, self.nk_down)  # [E, T, H]
+    return torch.einsum("eth,te->th", out.float(), aff).to(x.dtype)
+
+
 def _tp_moe_forward(self, hidden_states):
     from torch.distributed import _functional_collectives as fc
 
     b, t, h = hidden_states.shape
     x = hidden_states.view(-1, h)
-    _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
-    n_exp = self.nk_gate_up.shape[0]
-    aff = torch.zeros(x.shape[0], n_exp, dtype=torch.float32, device=x.device).scatter(1, index, weights.float())
-    if x.shape[0] <= 8 and x.device.type == "neuron":
-        out = _selective_kernel()(x, self.nk_gate_up, self.nk_down, aff, index.to(torch.int32))
-        out = out[0] if isinstance(out, (tuple, list)) else out
-    else:  # dense: every expert's slice on every row, weighted (0 = not routed)
-        gate_up = torch.einsum("th,ehkr->ektr", x, self.nk_gate_up)  # [E, 2, T, r]
-        act = F.silu(gate_up[:, 0]) * gate_up[:, 1]  # [E, T, r]
-        out = torch.einsum("etr,erh->eth", act, self.nk_down)  # [E, T, H]
-        out = torch.einsum("eth,te->th", out.float(), aff).to(x.dtype)
-    out = fc.all_reduce(out.reshape(-1, h).to(x.dtype), "sum", torch.distributed.group.WORLD)
+    out = _moe_local(self, x, use_nki=x.shape[0] <= 8 and x.device.type == "neuron")
+    out = fc.all_reduce(out.reshape(-1, h).contiguous(), "sum", torch.distributed.group.WORLD)
     return out.reshape(b, t, h)
+
+
+def check_nki_experts(model, n_layers=3, rows=1):
+    """NKI selective decode vs the dense path, same input, per layer (this rank's partial): max abs diff, cosine."""
+    torch.manual_seed(0)
+    res = []
+    for i, layer in enumerate(model.model.language_model.layers[:n_layers]):
+        x = (torch.randn(rows, model.config.text_config.hidden_size) * 0.5).to(layer.mlp.nk_gate_up.dtype)
+        x = x.to(layer.mlp.nk_gate_up.device)
+        a = _moe_local(layer.mlp, x, use_nki=True).float().cpu()
+        b = _moe_local(layer.mlp, x, use_nki=False).float().cpu()
+        res.append((i, (a - b).abs().max().item(), b.abs().max().item(),
+                    F.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()))
+    return res

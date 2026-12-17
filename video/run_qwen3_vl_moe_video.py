@@ -59,6 +59,10 @@ if args.compile and args.experts == "tp_nki":
     qv.to_tp_experts(model)
     if rank0:
         print(f"MEMORY after re-shard (GiB): {mem()}")
+    with torch.inference_mode():
+        for i, diff, scale, cos in qv.check_nki_experts(model):
+            if rank0:
+                print(f"EXPERTS CHECK layer {i}: nki vs dense max_abs_diff={diff:.3e} (|dense| max {scale:.3e}) cosine={cos:.6f}")
     if rank0:
         print(f"EXPERTS re-sharded EP -> TP on the intermediate dim in {time.time() - t_rs:.1f}s "
               f"(gate_up {tuple(model.model.language_model.layers[0].mlp.nk_gate_up.shape)})")
