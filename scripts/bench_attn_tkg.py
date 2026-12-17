@@ -28,7 +28,9 @@ p.add_argument("--hidden", type=int, default=2048)
 p.add_argument("--q-heads", type=int, default=16, help="per rank (32 / TP)")
 p.add_argument("--kv-heads", type=int, default=2, help="per rank (4 / TP)")
 p.add_argument("--head-dim", type=int, default=128)
-p.add_argument("--max-len", type=int, default=1020, help="StaticCache length (764 prompt + 256 new)")
+p.add_argument("--max-len", type=int, default=1024,
+               help="StaticCache length: 764 prompt + 256 new, padded to a multiple of 256 (the kernel splits the cache "
+                    "over the 2 cores of LNC2 in 128-row tiles)")
 p.add_argument("--pos", type=int, default=890, help="cache position of the decode token")
 p.add_argument("--hbm-tbs", type=float, default=1.225, help="assumed HBM TB/s per LNC2 core, for the floor")
 args = p.parse_args()

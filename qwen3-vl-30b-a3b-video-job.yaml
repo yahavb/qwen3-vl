@@ -149,6 +149,8 @@ spec:
                 fi
                 # a kernel swap or ablation set by env leaves the torch graph unchanged: its own compile cache, never a stale NEFF
                 VARIANT=$(echo "$ABL $KENV" | tr -c 'A-Za-z0-9\n' '_' | sed 's/^_*//; s/_*$//')
+                # each bench script / path gets its own cache too (the profile step picks the newest NEFF there)
+                [ "${RUNG:0:1}" = "B" ] && VARIANT="${VARIANT:+${VARIANT}_}$(echo "$BENCH" | tr -c 'A-Za-z0-9\n' '_')"
                 CC=/cache/video/cc/$CODE_HASH${VARIANT:+/$VARIANT}
                 export TORCH_NEURONX_NEFF_CACHE_DIR=$CC/neff TORCH_NEURONX_HLO_CACHE_DIR=$CC/hlo NKI_COMPILE_CACHE_URL=$CC/nki NEURON_COMPILE_CACHE_URL=$CC/neuron
                 mkdir -p "$TORCH_NEURONX_NEFF_CACHE_DIR" "$TORCH_NEURONX_HLO_CACHE_DIR" "$NKI_COMPILE_CACHE_URL" "$NEURON_COMPILE_CACHE_URL"

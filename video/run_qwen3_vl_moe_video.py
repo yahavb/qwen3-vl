@@ -92,7 +92,7 @@ if args.compile and args.experts in ("tp_nki", "tp_fused"):
 if args.compile and args.attn == "tkg":
     qv.to_tkg_attention(model)
     with torch.inference_mode():
-        for i, c_out, c_k, c_v in qv.check_tkg_attention(model, 1020, 890):
+        for i, c_out, c_k, c_v in qv.check_tkg_attention(model, 1024, 890):
             if rank0:
                 print(f"ATTN CHECK layer {i}: attention_block_tkg vs HF math out cosine={c_out:.6f} "
                       f"K row cosine={c_k:.6f} V row cosine={c_v:.6f}")
@@ -129,7 +129,10 @@ def prefill(cache):
     return mm_prefill(text_ids, vid_pos, feats, deepstack, cache, pos4)
 
 
-cache = qv.make_static_cache(model.config.text_config, prompt_len + args.max_new_tokens, model.dtype, dev, tp_size=tp)
+cache_len = prompt_len + args.max_new_tokens
+if args.attn == "tkg":  # attention_block_tkg splits the cache over LNC2's 2 cores in 128-row tiles
+    cache_len = -(-cache_len // 256) * 256
+cache = qv.make_static_cache(model.config.text_config, cache_len, model.dtype, dev, tp_size=tp)
 with torch.inference_mode():
     ref = None
     if args.vision == "compile":
