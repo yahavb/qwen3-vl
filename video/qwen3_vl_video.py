@@ -213,13 +213,31 @@ def setup_local_logits(model):
     if w.shape[0] * world != vocab:
         return False
     model.qv_lm_w, model.qv_lm_off = w.contiguous(), rank * w.shape[0]
+    if _os.environ.get("QV_LOGITS_NKI", "0") == "1":
+        model.qv_lm_wt = w.t().contiguous()  # [H, V / world] for the kernel's weight streams (+0.29 GiB a rank)
     return True
+
+
+def _lm_head_kernel():
+    if "lm_head" not in _NKI:
+        import nki
+        from torch_neuronx.nki_hop import wrap_nki
+
+        import lm_head_tkg
+
+        _NKI["lm_head"] = wrap_nki(nki.jit(lm_head_tkg.lm_head_tkg))[
+            int(_os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
+    return _NKI["lm_head"]
 
 
 def _logits_local(model, hidden):
     from torch.distributed import _functional_collectives as fc
 
-    logits = F.linear(hidden[:, -1], model.qv_lm_w).float()  # [1, V / world]
+    if getattr(model, "qv_lm_wt", None) is not None:  # QV_LOGITS_NKI: the shard's GEMV in video/lm_head_tkg.py
+        logits = _lm_head_kernel()(hidden[:, -1].contiguous(), model.qv_lm_wt)
+        logits = logits[0] if isinstance(logits, (tuple, list)) else logits
+    else:
+        logits = F.linear(hidden[:, -1], model.qv_lm_w).float()  # [1, V / world]
     if _os.environ.get("QV_LOGITS_LOCAL_TOPK", "0") == "1":  # the shard's top-2 by topk (as the stock path)
         t = logits.topk(2, dim=-1)
         v1, v2, i1 = t.values[:, :1], t.values[:, 1:], t.indices[:, :1]
