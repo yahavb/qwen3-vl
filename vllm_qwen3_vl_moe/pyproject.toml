@@ -1,0 +1,22 @@
+# Registers Qwen3VLMoeForConditionalGeneration (Qwen3-VL-30B-A3B), text only, with vLLM in every process through a
+# general-plugin entry point. Needs vllm-neuron's Qwen3-MoE contrib package installed first:
+#     pip install -e <vllm-neuron>/contrib/models/qwen3_moe
+#     pip install -e vllm_qwen3_vl_moe
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-qwen3-vl-moe-text"
+version = "0.1.0"
+description = "Qwen3VLMoeForConditionalGeneration (text only) for vllm-neuron, on its Qwen3-MoE contrib model"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+qwen3_vl_moe_text_neuron = "qwen3_vl_moe_text_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"qwen3_vl_moe_text_neuron" = "src"}
+packages = ["qwen3_vl_moe_text_neuron"]
