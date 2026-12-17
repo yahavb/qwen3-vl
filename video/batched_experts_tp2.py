@@ -95,6 +95,23 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
     load(0)
     h1_dim = dims.hidden_layout.get_h1_dim()
     first_down = True
+    if _os.environ.get("QV_BX_LOADS_ONLY", "0") == "1":
+        # timing only (wrong output): the same weight loads, no compute; one tiny matmul per group keeps each load
+        # consumed and acc written
+        for k0 in range(0, K, G):
+            if n_buf > 1 and k0 + G < K:
+                load(k0 + G)
+            for e in range(min(G, K - k0)):
+                x = hidden.select(dim=h1_dim, index=0)
+                for c in range(n_acc):
+                    nisa.nc_matmul(acc[c][0:1, 0:1], x, gu_w[k0 + e].select(dim=1, index=H1s - 1)[0:H0, 0:1],
+                                   accumulate=not first_down)
+                    nisa.nc_matmul(acc[c][0:1, 0:1], dn_w[k0 + e][-1][0:1, 0:1], dn_w[k0 + e][-1][0:1, 0:1],
+                                   accumulate=True)
+                first_down = False
+            if n_buf == 1 and k0 + G < K:
+                load(k0 + G)
+        return
     for k0 in range(0, K, G):
         g = min(G, K - k0)
         if n_buf > 1 and k0 + G < K:
