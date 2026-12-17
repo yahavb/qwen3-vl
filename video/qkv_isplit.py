@@ -112,8 +112,13 @@ def qkv_i_split():
 
         out = sbm.alloc_heap((BxS, I), dtype=io_dtype, buffer=nl.sbuf)
         sbm.open_scope(name="qkv_isplit")
-        if group:  # the other group's columns are never read here; keep them finite
-            nisa.memset(out[0:BxS, 0:I], value=0)
+        if group:  # the columns this core does not compute are never read here; keep them finite. Only those
+            # columns: a full-tile fill overlapping the evictions raced with them (one head's V row zero in the bench)
+            cut, lo = sorted(segs), 0
+            for g0, n in cut + [(I, 0)]:
+                if g0 > lo:
+                    nisa.memset(out[0:BxS, lo:g0], value=0)
+                lo = max(lo, g0 + n)
         # this core's columns of every H row, in the hidden's column order: h = s*H0*H1s + h0*H1s + h1 sits at
         # hidden_sb[h0, :, s*H1s + h1]; local column l of w_sb is global column segs[k][0] + (l - local start of k)
         w_sb = sbm.alloc_stack((H0, ns, H1s, Ih), dtype=W.dtype, buffer=nl.sbuf, name="qkv_isplit_w")
