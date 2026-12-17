@@ -212,6 +212,10 @@ spec:
             - {name: QWEN3_VL_MOE_NORM_DMA_LOAD, value: "1"}
             # every third expert's weight loads on GpSimd (software DGE), a third issue queue (227.68 tok/s)
             - {name: QWEN3_VL_MOE_LOAD_SPREAD, value: "1"}
+            # prefill experts as whole experts per rank (8 a rank) on nkilib's hybrid kernel, which loops over filled
+            # blocks only. 2048-token image prefill 79 -> 77 ms device and the routing scatter gone (ef5e1c5): image first
+            # token 238 -> 121 ms, 13 streams 568 -> 758 tok/s; gate answer closer to fp32 (58/60 top-1 vs 66/71)
+            - {name: QWEN3_VL_MOE_EP_PREFILL, value: "1"}
             # log each vision tower call's time (one device sync before the prefill)
             - {name: QWEN3_VL_VISION_TIMING, value: "1"}
             # the scheduler loop's host timeline on TP0 (launch, submit, fences, the wait for outputs) and, inside the
