@@ -12,12 +12,14 @@ echo "PROFILE ntff files: $(find "$DIR" -name '*.ntff' | wc -l), neff files: $(f
 find "$DIR" -name '*.ntff' | sed -n '1,20p'
 find "$DIR" -name '*.ntff' | while read -r ntff; do
   stem=$(basename "$ntff" .ntff); stem=${stem%%_rank_*}
-  neff=$(find "$DIR" -name "${stem}.neff" | head -1)
-  [ -z "$neff" ] && neff=$(find "$(dirname "$ntff")" -maxdepth 1 -name '*.neff' | head -1)
+  # the runtime names a profiled program's pair <id>_vnc_<n>.ntff and neff_<id>_vnc_<n>.neff
+  neff=$(find "$DIR" \( -name "${stem}.neff" -o -name "neff_${stem}.neff" \) | head -1)
   [ -z "$neff" ] && { echo "PROFILE $stem: no neff"; continue; }
   echo "PROFILE pair: $(basename "$neff") + $(basename "$ntff") ($(wc -c < "$ntff") bytes)"
   timeout 3000 "$PROF" view -n "$neff" -s "$ntff" --output-format summary-json > "$OUT/$stem.json" 2> "$OUT/$stem.err" || \
     { echo "PROFILE $stem: view failed:"; tail -5 "$OUT/$stem.err"; }
+  [ -n "${SUMMARY_TEXT:-}" ] && timeout 3000 "$PROF" view -n "$neff" -s "$ntff" --output-format summary-text 2>&1 | \
+    grep -E "time|percent|count|bytes|flops|mfu" | head -80 | sed "s/^/SUMMARY $stem: /"
 done
 python3 - "$OUT" <<'PY'
 import glob, json, os, sys
