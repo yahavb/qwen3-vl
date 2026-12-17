@@ -272,8 +272,21 @@ def _selective_expert_moe_tkg(
             )
             down_acc = down_psum_banks(dims, sbm, f"T{global_token_idx}_fdn_acc")
 
+        # video branch: QWEN3_VL_MOE_BATCHED_EXPERTS=1 (with the non-swap down): every routed expert in one pass
+        batched = noswap_down and os.environ.get("QWEN3_VL_MOE_BATCHED_EXPERTS", "0") == "1"
+        print(f"KMM selective loop: batched={batched}", file=_sys.stderr, flush=True)
+        if batched:
+            from batched_experts_tp2 import batched_experts_tp2
+
+            batched_experts_tp2(
+                hidden=input_sb.slice(dim=1, start=global_token_idx, end=global_token_idx + 1),
+                expert_idx=expert_idx, token_idx=global_token_idx,
+                gate_up_all=initial_gate_proj_weights, down_all=initial_down_proj_weights,
+                affinity=expert_affinity_sb, acc=down_acc, params=params, dims=dims, sbm=sbm,
+            )
+
         sbm.open_scope(interleave_degree=memory_safe_degree)
-        for expert_k_idx in range(dims.K):
+        for expert_k_idx in range(0 if batched else dims.K):
             sbm.set_name_prefix(f"T{global_token_idx}_K{expert_k_idx}_")
             # Gate Up projection
 

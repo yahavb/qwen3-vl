@@ -1,0 +1,121 @@
+"""All K routed experts of one decode token in one pass, for a per-rank intermediate I > 64 (TP2: I = 384).
+
+Generalizes the text track's batched_experts_t1 (sglang-neuron q3vl-batched 3619c34, which needs 2I <= 128):
+- loads: one hwdge DMA per expert for its gate/up, [H0, H1_shard, 2, I] (h = h0 * H1_shard + h1), so each partition
+  reads H1_shard consecutive H rows of [H, 2, I] in one contiguous run (8 x 2I x 2 B = 12 KB here, against the
+  768-byte packets of nkilib's per-tile loads); down rows in 128-row I tiles [128, H_per_shard]; all issued first
+- gate/up: the token's H tile stationary (one LDWEIGHTS per H tile reused by every expert of a group), each expert's
+  [128 H, 2I] row moving in <= 512-column pieces that never cross a PSUM bank; result [1, G * 2I] in banks 0..
+- per group of G experts: one LNC exchange, one silu, one multiply, one routing-weight scale over [1, G, I]
+- down: per expert and 128-row I tile, the activation column stationary, the weight rows moving 512 H columns per
+  matmul, every expert and tile summed in acc (the non-swap down's PSUM banks, the top ones)
+PSUM: gate/up 3 banks (G = 2 at I = 384), transpose bank 3, acc the top banks."""
+
+import nki.isa as nisa
+import nki.language as nl
+from nkilib.core.moe.moe_tkg.mlp_tkg_gate_up_projection import _clamp_lower_upper_limit
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type
+
+
+def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, affinity, acc, params, dims, sbm):
+    H0, I, H1s, K, Hs, n = dims.H0, dims.I, dims.H1_shard, dims.K, dims.H_per_shard, dims._psum_fmax
+    P0 = dims._pmax
+    W = 2 * I
+    nI = div_ceil(I, P0)
+    kernel_assert(not params.quant_params.is_quant(), "batched experts is bf16 only")
+    kernel_assert(params.bias_params.gate_proj_bias_tensor is None, "batched experts has no bias support")
+    kernel_assert(H0 * H1s == Hs, "batched experts expects H_per_shard = H0 * H1_shard")
+    n_acc = len(acc)
+    G = max(1, ((dims._psum_bmax - n_acc - 1) * n) // W)  # experts a group: gate/up banks + 1 transpose bank fit
+    G = min(G, K)
+    n_gu_banks = div_ceil(G * W, n)
+    kernel_assert(n_gu_banks + 1 + n_acc <= dims._psum_bmax, f"PSUM: {n_gu_banks} + 1 + {n_acc} banks")
+    prefix = sbm.get_name_prefix()
+    auto = sbm.is_auto_alloc()
+
+    def psum(shape, bank, name):
+        return nl.ndarray(shape, dtype=nl.float32, buffer=nl.psum, name=f"{prefix}{name}",
+                          address=None if auto else (0, bank * n * 4))
+
+    # every load in flight before any compute
+    off = dims.H1_offset * H0
+    gu_w, dn_w = [], []
+    for k in range(K):
+        off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
+        g_view = gate_up_all.select(dim=0, index=off_k).slice(dim=0, start=off, end=off + Hs).reshape_dim(
+            dim=0, shape=(H0, H1s))
+        g_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_all.dtype, name=f"bx_gu_{k}", buffer=nl.sbuf)
+        nisa.dma_copy(dst=g_sb, src=g_view, dge_mode=nisa.dge_mode.hwdge)
+        gu_w.append(g_sb.flatten_dims(2, 3))  # [H0, H1s, 2I]
+        tiles = []
+        for t in range(nI):
+            rows = min(P0, I - t * P0)
+            d_sb = sbm.alloc_stack((rows, Hs), dtype=down_all.dtype, name=f"bx_dn_{k}_{t}", buffer=nl.sbuf)
+            nisa.dma_copy(dst=d_sb, src=down_all.select(dim=0, index=off_k).slice(dim=0, start=t * P0, end=t * P0 + rows)
+                          .slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
+            tiles.append(d_sb)
+        dn_w.append(tiles)
+
+    h1_dim = dims.hidden_layout.get_h1_dim()
+    first_down = True
+    for k0 in range(0, K, G):
+        g = min(G, K - k0)
+        gu_ps = [psum((P0, n), b, f"bx_gu_ps{k0}_{b}") for b in range(div_ceil(g * W, n))]
+        # gate/up: [1, g * 2I]; expert e's columns [e * W, (e + 1) * W) cut at bank boundaries
+        pieces = []
+        for e in range(g):
+            c = 0
+            while c < W:
+                col = e * W + c
+                b, o = col // n, col % n
+                size = min(W - c, n - o)
+                pieces.append((e, c, size, b, o))
+                c += size
+        for h1 in range(H1s):
+            x = hidden.select(dim=h1_dim, index=h1)  # [H0, 1]
+            for e, c, size, b, o in pieces:
+                nisa.nc_matmul(gu_ps[b][0:1, o:o + size], x,
+                               gu_w[k0 + e].select(dim=1, index=h1).slice(dim=1, start=c, end=c + size),
+                               accumulate=(h1 > 0))
+        gu = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_gu{k0}", buffer=nl.sbuf, align=4)
+        for b in range(len(gu_ps)):
+            lo, hi = b * n, min(g * W, (b + 1) * n)
+            nisa.tensor_copy(dst=gu[0:1, lo:hi], src=gu_ps[b][0:1, 0:hi - lo])
+        if dims.num_shards > 1:
+            recv = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_recv{k0}", buffer=nl.sbuf, align=4)
+            nisa.sendrecv(src=gu, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id),
+                          pipe_id=0)
+            nisa.tensor_tensor(dst=gu, data1=gu, data2=recv, op=nl.add)
+
+        g4 = gu.reshape_dim(dim=1, shape=(g, 2, I))
+        gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [1, g, I]
+        _clamp_lower_upper_limit(gate_v, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+        nisa.activation(dst=gate_v, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_v, scale=1.0)
+        _clamp_lower_upper_limit(up_v, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+        act = sbm.alloc_stack((1, g * I), dtype=nl.float32, name=f"bx_act{k0}", buffer=nl.sbuf, align=4)
+        act3 = act.reshape_dim(dim=1, shape=(g, I))
+        nisa.tensor_tensor(dst=act3, data1=gate_v, data2=up_v, op=nl.multiply)
+        aff_b = affinity.ap(pattern=[[K, 1], [1, g], [0, I]], offset=k0)  # row 0, experts k0.., broadcast over I
+        nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
+
+        # [1, 128] pieces of each expert's activation -> columns of one [128, g * nI] PSUM tile, one cast to bf16
+        tp = psum((P0, g * nI), len(gu_ps), f"bx_tp{k0}")
+        for e in range(g):
+            for t in range(nI):
+                rows = min(P0, I - t * P0)
+                j = e * nI + t
+                nisa.nc_transpose(dst=tp[0:rows, j:j + 1], data=act[0:1, e * I + t * P0:e * I + t * P0 + rows])
+        act_t = sbm.alloc_stack((P0, g * nI), dtype=down_all.dtype, name=f"bx_act_t{k0}", buffer=nl.sbuf)
+        nisa.tensor_copy(dst=act_t, src=tp)
+
+        for e in range(g):
+            for t in range(nI):
+                rows = min(P0, I - t * P0)
+                j = e * nI + t
+                for c in range(n_acc):
+                    size = min(n, Hs - c * n)
+                    nisa.nc_matmul(acc[c][0:1, 0:size], act_t[0:rows, j:j + 1],
+                                   dn_w[k0 + e][t].slice(dim=1, start=c * n, end=c * n + size),
+                                   accumulate=not first_down)
+                first_down = False
