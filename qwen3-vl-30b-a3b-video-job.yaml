@@ -118,6 +118,9 @@ spec:
                   A24R) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; ABL=no_moe_allreduce ;;
                   A24E) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; ABL=no_experts ;;
                   A24K) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; ABL=no_kernel ;;
+                  # A24X*: the per-layer breakdown with the batched experts kernel on (base / no experts at all)
+                  A24X) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
+                  A24XE) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1"; ABL=no_experts ;;
                   P4) FLAGS="--compile --vision eager" ;;
                   P5) FLAGS="--compile --vision compile" ;;
                   # B*: single-core moe_tkg benchmark (video/bench_moe_tkg.py), no model; BKP / BDP under the device profile
