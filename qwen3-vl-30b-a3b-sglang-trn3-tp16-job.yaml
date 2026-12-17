@@ -170,6 +170,8 @@ spec:
             - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
             - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_QKV_ICOL, value: "1"}
+            # the fused attention and MoE input norms load x with one strided DMA, not PE transposes (225.30 tok/s)
+            - {name: QWEN3_VL_MOE_NORM_DMA_LOAD, value: "1"}
             - {name: CLIENT_RUNS, value: "4"}
             - {name: RUN_GSM8K, value: "1"}
             - {name: GSM8K_N, value: "100"}
