@@ -141,7 +141,7 @@ def act_trim_enabled() -> bool:
     How: while the kernel traces, `nisa` in those two modules is a proxy whose activation() keeps every function but
     square and rsqrt. square -> a Vector multiply x*x; rsqrt(data*scale + bias) -> one Vector tensor_scalar
     (multiply, add) and one GpSimd rsqrt (the ALU rsqrt is GpSimd-only, SBUF-only)."""
-    return os.environ.get("QV_ATTN_ACT_TRIM", "0") == "1"
+    return os.environ.get("QV_ATTN_ACT_TRIM", "0") in ("1", "norm", "qk")
 
 
 class _NisaActTrim:
@@ -182,8 +182,12 @@ def act_table_trim():
     import nki.isa as nisa
     import nki.language as nl
 
-    mods = [importlib.import_module(m) for m in ("nkilib.core.subkernels.rmsnorm_tkg",
-                                                  "nkilib.experimental.transformer.attention_block_tkg")]
+    # QV_ATTN_ACT_TRIM=norm: only the input norm (rmsnorm_tkg); =qk: only the Q/K norm (attention_block_tkg)
+    which = os.environ.get("QV_ATTN_ACT_TRIM", "1")
+    names = {"norm": ("nkilib.core.subkernels.rmsnorm_tkg",),
+             "qk": ("nkilib.experimental.transformer.attention_block_tkg",)}.get(
+        which, ("nkilib.core.subkernels.rmsnorm_tkg", "nkilib.experimental.transformer.attention_block_tkg"))
+    mods = [importlib.import_module(m) for m in names]
     saved = {m: m.nisa for m in mods}
     proxies = {m: _NisaActTrim(nisa, nl, m.__name__.rsplit(".", 1)[-1]) for m in mods}
     for m, p in proxies.items():

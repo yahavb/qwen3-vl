@@ -163,7 +163,10 @@ spec:
                   # BAG*: BAB with each core computing only its own KV group's Q/K/V columns (no swap after QKV)
                   BAG|BAGP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1" ;;
                   # BAT*: BAG with the norms' square/rsqrt off the Scalar activation table
-                  BAT2|BAT2P) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_ATTN_ACT_TRIM=1" ;;
+                  BAT2|BAT2P) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_ATTN_ACT_TRIM=1" ;;  # BAT3: no group split; BAT4: input norm only; BAT5: Q/K norm only
+                  BAT3) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_ACT_TRIM=1" ;;
+                  BAT4) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_ATTN_ACT_TRIM=norm" ;;
+                  BAT5) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_ATTN_ACT_TRIM=qk" ;;
                   BD|BDP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
                 esac
