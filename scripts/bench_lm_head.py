@@ -45,6 +45,18 @@ print(f"BENCH CHECK lm_head: max|d| {float(d.max()):.4f} at col {i} (ref {float(
       f"|ref| max {float(ref.abs().max()):.3f}; cols with |d| > 0.1: {int((d > 0.1).sum())}; worst groups {worst}; "
       f"top1 out {int(out.argmax())} ref {int(ref.argmax())}", flush=True)
 
+# the stock path's math, compiled: F.linear(x, w [V, H]) in bf16 on the device (what lm_head does on the shard)
+w_vh = w_t.t().contiguous().to(dev)
+stock = torch.compile(lambda xx: torch.nn.functional.linear(xx, w_vh), backend="neuron", fullgraph=True,
+                      dynamic=False)
+so = stock(x_d).float().cpu()[0]
+ds = (so - ref).abs()
+j = int(ds.argmax())
+print(f"BENCH CHECK stock compiled F.linear: max|d| {float(ds.max()):.4f} at col {j} (ref {float(ref[j]):.4f} out "
+      f"{float(so[j]):.4f}); cols with |d| > 0.1: {int((ds > 0.1).sum())}; top1 {int(so.argmax())}; "
+      f"kernel vs stock max|d| {float((out - so).abs().max()):.4f}", flush=True)
+del w_vh
+
 f = torch.compile(call, backend="neuron", fullgraph=True, dynamic=False)
 f(x_d)
 torch.neuron.synchronize()
