@@ -114,6 +114,7 @@ spec:
                   V5XA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
                   A24XAH) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1" ;;
                   A24XAI) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
+                  A24XAIE) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1"; ABL=no_experts ;;
                   V5XAI) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   V5XAH) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1" ;;
                   A24XA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
