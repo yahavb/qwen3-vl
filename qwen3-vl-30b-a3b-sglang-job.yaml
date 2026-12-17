@@ -27,7 +27,7 @@ spec:
         node-type: trn2
       resourceClaims:
         - name: neuron
-          resourceClaimTemplateName: s-lnc2
+          resourceClaimTemplateName: m-lnc2
       initContainers:
         - name: neuron-healthcheck
           image: public.ecr.aws/neuron/neuron-observer:0.2.0
@@ -147,7 +147,7 @@ spec:
             - {name: PLUGIN_REF, value: ""}
             - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
             - {name: SERVED_NAME, value: "Qwen3-VL-30B-A3B"}
-            - {name: TP_DEGREE, value: "4"}
+            - {name: TP_DEGREE, value: "8"}
             - {name: EP_DEGREE, value: "1"}
             - {name: CONTEXT_LENGTH, value: "4096"}
             - {name: CHUNK, value: "2048"}
