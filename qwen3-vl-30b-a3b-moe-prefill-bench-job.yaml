@@ -43,8 +43,7 @@ spec:
               done
               if [ -n "${PROFILE_CASE:-}" ]; then
                 # one case under the runtime's device profile (one process, no collectives), then its summary
-                NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_DEVICE_PROFILE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=1 \
-                  NEURON_RT_INSPECT_OUTPUT_DIR=/tmp/moe_prof timeout 1800 python3 scripts/moe_prefill_bench.py --cases "$PROFILE_CASE" || true
+                MOE_PROFILE_DIR=/tmp/moe_prof timeout 1800 python3 scripts/moe_prefill_bench.py --cases "$PROFILE_CASE" || true
                 SUMMARY_TEXT=1 bash scripts/profile_programs.sh /tmp/moe_prof || true
               fi
               echo "════════ MOEBENCH DONE ════════"

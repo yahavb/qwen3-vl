@@ -141,6 +141,15 @@ for name in a.cases.split(","):
         out.cpu()
         times.append((time.perf_counter() - t) / WINDOW * 1e3)
     med = statistics.median(times)
+    if os.environ.get("MOE_PROFILE_DIR"):
+        # the plugin's device-profile window (torch-neuronx's runtime and device profile) over three calls
+        from sglang_neuron.model_executor.profiling import device_profile
+
+        with device_profile(os.path.join(os.environ["MOE_PROFILE_DIR"], name)):
+            for _ in range(3):
+                out = fn(*args)
+            out.cpu()
+        print(f"MOEBENCH {name}: profiled into {os.environ['MOE_PROFILE_DIR']}/{name}", flush=True)
     blocks = _num_blocks(tokens, TOP_K, local, HYB_BLOCK if hybrid else 128)
     print("MOEBENCH " + json.dumps(dict(case=name, block=HYB_BLOCK if hybrid else 128, local_experts=local, cols=cols, tokens=tokens, real=n_real,
                                         static_blocks=blocks, built_s=round(built, 1), ms=round(med, 3),
