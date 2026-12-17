@@ -17,6 +17,7 @@ Example:
 import argparse
 import http.client
 import json
+import os
 import statistics
 import threading
 import time
@@ -26,12 +27,16 @@ FILLER = ("The quarterly operations review covered supply logistics, regional de
           "contracts, safety incidents, and customer feedback across every site. ")
 
 
+_NONCE = f"{os.getpid()}-{time.time_ns() % 10**9}"
+
+
 def make_prompts(tokenizer, n_tokens, count, tag):
     """count distinct chat messages whose templated prompt is about n_tokens tokens."""
     base = tokenizer(FILLER * (n_tokens // 20 + 50))["input_ids"]
     out = []
     for i in range(count):
-        head = f"Request {tag}-{i:05d}. Summarize the report below.\n"
+        # a per-process nonce: a prompt that repeats an earlier run's would hit the server's prefix cache
+        head = f"Request {tag}-{_NONCE}-{i:05d}. Summarize the report below.\n"
         msgs = [{"role": "user", "content": head}]
         overhead = len(tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
         body = tokenizer.decode(base[: max(1, n_tokens - overhead)])
