@@ -81,6 +81,11 @@ def _selective_forward_decode(moe):
     import vllm_neuron.functional as NF
     from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, RouterActFnType
 
+    from qwen3_vl_moe_text_neuron import kmm
+
+    if kmm.enabled():
+        kmm.install()
+
     def forward_decode(hidden_states, gamma):
         output = NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0), gamma=gamma.unsqueeze(0).to(torch.float32),
