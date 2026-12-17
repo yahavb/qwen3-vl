@@ -8,13 +8,16 @@ PROF=neuron-explorer; command -v "$PROF" >/dev/null || PROF=neuron-profile
 echo "PROFILE cli: $PROF; tree of $DIR (largest 30 files):"
 find "$DIR" -type f -printf '%s %p\n' 2>/dev/null | sort -rn | head -30 | awk '{printf "  %8.1f MB  %s\n", $1/1e6, $2}'
 OUT=/tmp/prof_summaries; mkdir -p "$OUT"
+echo "PROFILE ntff files: $(find "$DIR" -name '*.ntff' | wc -l), neff files: $(find "$DIR" -name '*.neff' | wc -l)"
+find "$DIR" -name '*.ntff' | sed -n '1,20p'
 find "$DIR" -name '*.ntff' | while read -r ntff; do
   stem=$(basename "$ntff" .ntff); stem=${stem%%_rank_*}
   neff=$(find "$DIR" -name "${stem}.neff" | head -1)
   [ -z "$neff" ] && neff=$(find "$(dirname "$ntff")" -maxdepth 1 -name '*.neff' | head -1)
   [ -z "$neff" ] && { echo "PROFILE $stem: no neff"; continue; }
-  timeout 900 "$PROF" view -n "$neff" -s "$ntff" --output-format summary-json > "$OUT/$stem.json" 2>/dev/null || \
-    echo "PROFILE $stem: view failed"
+  echo "PROFILE pair: $(basename "$neff") + $(basename "$ntff") ($(wc -c < "$ntff") bytes)"
+  timeout 3000 "$PROF" view -n "$neff" -s "$ntff" --output-format summary-json > "$OUT/$stem.json" 2> "$OUT/$stem.err" || \
+    { echo "PROFILE $stem: view failed:"; tail -5 "$OUT/$stem.err"; }
 done
 python3 - "$OUT" <<'PY'
 import glob, json, os, sys
