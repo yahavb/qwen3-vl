@@ -159,6 +159,9 @@ spec:
             # decode experts in moe_tkg selective mode: each token reads its 8 experts, not all 128 (needs EP 1).
             # trn2 TP4: 22.09 -> 83.44 tok/s, TTFT 0.176 -> 0.121 s, GSM8K-100 0.98
             - {name: QWEN3_VL_MOE_SELECTIVE_DECODE, value: "1"}
+            # the decode's post-attention norm + router + routed experts in one moe_block_tkg call per layer
+            # trn2 TP4: 83.44 -> 110.89 tok/s, GSM8K-100 0.97
+            - {name: QWEN3_VL_MOE_FUSED_DECODE, value: "1"}
             - {name: CLIENT_RUNS, value: "4"}
             - {name: RUN_GSM8K, value: "1"}
             - {name: GSM8K_N, value: "100"}
