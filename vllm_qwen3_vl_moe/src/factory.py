@@ -12,6 +12,7 @@ model has no SupportsMRoPE, so the runner gives it 1-D positions."""
 
 import copy
 import os
+import sys
 
 import torch
 from transformers import PretrainedConfig
@@ -90,9 +91,15 @@ def _selective_forward_decode(moe):
     if kmm.enabled():
         kmm.install()
 
+    # QWEN3_VL_MOE_GAMMA_BF16=1: the norm weight as stored (bf16), no per-layer fp32 cast before the kernel; in SGLang
+    # TP16 the cast sat on the queue that triggers the attention all-reduce (209.55 -> 212.11 tok/s, GSM8K 0.98)
+    gamma_bf16 = os.environ.get("QWEN3_VL_MOE_GAMMA_BF16", "0") == "1"
+    print(f"QWEN3_VL_MOE_GAMMA_BF16={int(gamma_bf16)}: selective decode MoE gamma "
+          f"{'bf16 as stored' if gamma_bf16 else 'cast to fp32'}", file=sys.stderr, flush=True)
+
     def forward_decode(hidden_states, gamma):
         output = NF.moe_block_tkg(
-            inp=hidden_states.unsqueeze(0), gamma=gamma.unsqueeze(0).to(torch.float32),
+            inp=hidden_states.unsqueeze(0), gamma=gamma.unsqueeze(0) if gamma_bf16 else gamma.unsqueeze(0).to(torch.float32),
             router_weights=moe.router_weight_t, expert_gate_up_weights=moe._gate_up_4d(),
             expert_down_weights=moe.down_proj_weight, top_k=moe.num_experts_per_token, eps=moe.rms_norm_eps,
             router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=moe.norm_topk_prob,
