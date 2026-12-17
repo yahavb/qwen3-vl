@@ -247,8 +247,11 @@ def _logits_local(model, hidden):
     if getattr(model, "qv_lm_wt", None) is not None and not getattr(model, "qv_lm_ref", False):
         logits = _lm_head_kernel()(hidden[:, -1].contiguous(), model.qv_lm_wt)  # video/lm_head_tkg.py
         logits = logits[0] if isinstance(logits, (tuple, list)) else logits
+        # rounded to bf16 as the stock lm_head's output (its margins come in 0.125 steps near 20): the fp32 kernel
+        # logits broke a near-tie differently ~60 tokens in (answer drift, not error)
+        logits = logits.to(torch.bfloat16).float()
     elif getattr(model, "qv_lm_wt", None) is not None:  # reference for the check: the same weights in torch
-        logits = (hidden[:, -1].float() @ model.qv_lm_wt.float())
+        logits = (hidden[:, -1] @ model.qv_lm_wt).float()
     else:
         logits = F.linear(hidden[:, -1], model.qv_lm_w).float()  # [1, V / world]
     if _os.environ.get("QV_LOGITS_LOCAL_TOPK", "0") == "1":  # the shard's top-2 by topk (as the stock path)
