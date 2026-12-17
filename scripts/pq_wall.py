@@ -3,6 +3,7 @@ the kernel (NKI source file, else HLO op kind) with the most instruction time in
 collective runs, or to idle. The rows add up to the execution's wall time.
 Usage: pq_wall.py <parquet dir>"""
 import glob
+import os
 import re
 import sys
 
@@ -76,3 +77,19 @@ for k, v in sorted(agg.items(), key=lambda kv: -np.median(kv[1])):
     m = float(np.median(v))
     if m >= wall * 0.005:
         print(f"PQW {k:42s} {m / 1000:7.3f} ms {100 * m / wall:5.1f}%")
+
+# the same wall split by source line inside the files named in PQW_LINES (comma list), e.g. sglang_model.py
+want = [w for w in os.environ.get("PQW_LINES", "").split(",") if w]
+if want:
+    src = df["nki_source_location"].fillna("").astype(str)
+    for w in want:
+        sub = df[src.str.contains(w, regex=False)]
+        if not len(sub):
+            continue
+        lines = sub["nki_source_location"].str.split("/").str[-1]
+        tot = sub.groupby(lines)["duration_ns"].sum().sort_values(ascending=False).head(12)
+        ops = sub.groupby([lines, "opcode"])["duration_ns"].sum()
+        for name, v in tot.items():
+            top_ops = ops[name].sort_values(ascending=False).head(3)
+            print(f"PQW line {name:40s} instr {v / 1e6 / len(execs):7.3f} ms  "
+                  + ", ".join(f"{o} {t / 1e6 / len(execs):.2f}" for o, t in top_ops.items()))

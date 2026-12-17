@@ -63,7 +63,7 @@ spec:
                 sleep 20; kill $PQ 2>/dev/null || true
                 echo "PQ pair $NEFF"
                 python3 scripts/pq_ops.py $OUT | grep -E "^PQ engine|nki_source_location" | head -40 || tail -5 /tmp/pq_$i.log
-                python3 scripts/pq_wall.py $OUT || tail -5 /tmp/pq_$i.log
+                PQW_LINES="${PQW_LINES:-sglang_model.py,model.py}" python3 scripts/pq_wall.py $OUT || tail -5 /tmp/pq_$i.log
               done
               for S in $(find /tmp/prof -name ntrace.pb -printf '%h\n'); do
                 echo "SYSTRACE session $S"
