@@ -169,3 +169,26 @@ def noswap_down_store(acc, out_view, dims, sbm):
     for h1 in range(H1s):
         nisa.nc_transpose(dst=tp.slice(dim=1, start=h1, end=h1 + 1), data=stage_v.select(dim=2, index=h1))
     nisa.tensor_copy(dst=out_view, src=tp)
+
+
+def noswap_down_store_direct(acc, output, T_offset, dims, sbm, output_dtype):
+    """QV_BX_DIRECT_STORE=1 (T = 1, HBM output [T, H]): the down result [1, H_per_shard] (h = h0 * H1_shard + h1)
+    is already the output row's order (transpose_store's [T, H_per_shard] staging uses the same h order), so cast it
+    to the output dtype in SBUF and DMA it to output[T_offset, H1_offset * H0 :][:H_per_shard]. Skips the PE
+    transposes to [H0, H1_shard] and transpose_store's back to [T, H]: 8 single-lane strided copies of ~1.3 us each
+    at the end of every call (experts bench profile)."""
+    Hs, n = dims.H_per_shard, dims._psum_fmax
+    if ACC_QUADS > 1:
+        stage = sbm.alloc_stack((1, Hs), dtype=nl.float32, name="fdn_dstage", buffer=nl.sbuf, align=4)
+    row = sbm.alloc_stack((1, Hs), dtype=output_dtype, name="fdn_row", buffer=nl.sbuf)
+    for c in range(len(acc)):
+        size = min(n, Hs - c * n)
+        if ACC_QUADS > 1:
+            st = stage.slice(dim=1, start=c * n, end=c * n + size)
+            nisa.tensor_copy(dst=st, src=acc[c][0:1, 0:size])
+            for q in range(1, ACC_QUADS):
+                nisa.tensor_tensor(dst=st, data1=st, data2=acc[c][nl.ds(32 * q, 1), 0:size], op=nl.add)
+            nisa.tensor_copy(dst=row[0:1, c * n:c * n + size], src=st)
+        else:
+            nisa.tensor_copy(dst=row[0:1, c * n:c * n + size], src=acc[c][0:1, 0:size])
+    nisa.dma_copy(dst=output[nl.ds(T_offset, 1), nl.ds(dims.H1_offset * dims.H0, Hs)], src=row[0:1, 0:Hs])

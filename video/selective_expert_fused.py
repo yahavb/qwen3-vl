@@ -51,6 +51,7 @@ from fused_gate_up import (
     fused_gate_up_swap,
     noswap_down_accumulate,
     noswap_down_store,
+    noswap_down_store_direct,
 )
 
 # QWEN3_VL_MOE_DOWN_NOSWAP=1: the down projection with the activation stationary, experts summed in PSUM
@@ -248,6 +249,12 @@ def _selective_expert_moe_tkg(
     # convert dims.T to 1 to compute output by each token
     dims.T = 1
 
+    # QV_BX_DIRECT_STORE=1: one token, HBM [T, H] output: the non-swap down's row goes straight to HBM
+    direct_store = (os.environ.get("QV_BX_DIRECT_STORE", "0") == "1" and T_per_shard == 1
+                    and output.buffer != nl.sbuf and not params.transposed_out
+                    and os.environ.get(DOWN_NOSWAP_ENV, "0") == "1")
+    if direct_store:
+        print("KMM direct store: down row cast + one DMA to the output (no transposes)", flush=True)
     for local_token_idx in range(T_per_shard):
         global_token_idx = local_token_idx + T_offset
         sbm.set_name_prefix(f"T{global_token_idx}_")
@@ -450,7 +457,9 @@ def _selective_expert_moe_tkg(
 
             sbm.increment_section()
         sbm.close_scope()
-        if noswap_down:
+        if noswap_down and direct_store:
+            noswap_down_store_direct(down_acc, output, T_offset, dims, sbm, params.output_dtype)
+        elif noswap_down:
             noswap_down_store(down_acc, output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx], dims, sbm)
 
     # Save output result
@@ -460,7 +469,9 @@ def _selective_expert_moe_tkg(
 
     # Store output
     output_is_sbuf = output.buffer == nl.sbuf
-    if output_is_sbuf:
+    if direct_store:
+        pass  # stored per token above
+    elif output_is_sbuf:
         # Transpose output_temp [H0, H1_shard, T_per_shard] -> [H0, T, H1_shard] for SBUF output
         for h1_idx in range(dims.H1_shard):
             nisa.tensor_copy(dst=output[:, T_offset : T_offset + T_per_shard, h1_idx], src=output_temp[:, h1_idx, :])
