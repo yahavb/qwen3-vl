@@ -91,6 +91,7 @@ spec:
                   V5C) FLAGS="--compile --vision compile --experts tp_nki"; KENV="QWEN3_VL_MOE_GATE_UP_COLTILE=1" ;;
                   V5CD) FLAGS="--compile --vision compile --experts tp_nki"; KENV="QWEN3_VL_MOE_GATE_UP_COLTILE=1 QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   BC) FLAGS=""; KENV="QWEN3_VL_MOE_GATE_UP_COLTILE=1" ;;
+                  BCD|BCDP) FLAGS=""; KENV="QWEN3_VL_MOE_GATE_UP_COLTILE=1 QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   # D5N: P5N with the device profile (what runs inside each graph), 4 new tokens; 24 of 48 decoder layers, as the
                   # full model leaves no HBM for the profiler buffers (30.1 of ~35 GB used, profiler wants 2.4 GB a core)
                   D5N) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24" ;;
@@ -130,18 +131,26 @@ spec:
                 echo "RUNG CACHE $CC ($(find $CC -maxdepth 2 -type f | wc -l) top files) env: ${KENV:-none}"
                 if [ "${RUNG:0:1}" = "B" ]; then
                   BPROF=""
-                  if [ "${RUNG: -1}" = "P" ]; then
-                    BPROF=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$BPROF"
-                    BPROF_ENV="NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=0 NEURON_RT_INSPECT_DEVICE_PROFILE=1 NEURON_RT_INSPECT_OUTPUT_DIR=$BPROF"
-                  fi
-                  env ${BPROF:+$BPROF_ENV} $KENV python3 video/bench_moe_tkg.py \
-                    ${BPROF:+--iters 2} 2>&1 | tee "/tmp/results/rung_$RUNG.txt" | grep -E "^BENCH|Error|NCC_" || echo "████ RUNG $RUNG FAILED ████"
+                  [ "${RUNG: -1}" = "P" ] && { BPROF=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$BPROF"; }
+                  T0_B=$(date +%s)
+                  env $KENV python3 video/bench_moe_tkg.py 2>&1 | tee "/tmp/results/rung_$RUNG.txt" | grep -E "^BENCH|Error|NCC_" \
+                    || echo "████ RUNG $RUNG FAILED ████"
+                  grep -E "^KMM" "/tmp/results/rung_$RUNG.txt" | sort | uniq -c || true
                   if [ -n "$BPROF" ]; then
-                    NTFF=$(find "$BPROF" -name '*.ntff' -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2)
-                    STEM=$(basename "$NTFF" .ntff); NEFF=$(find "$(dirname "$NTFF")" -name "neff_${STEM}.neff" | head -1)
-                    echo "BENCH PROFILE $(find "$BPROF" -name '*.ntff' | wc -l) ntff; largest $NTFF ($(stat -c %s "$NTFF" 2>/dev/null) B) neff $NEFF"
+                    # the runtime inspector captured nothing here: profile the bench graph's NEFF directly (single core,
+                    # no collectives), the largest NEFF this rung wrote to its compile cache
+                    NEFF=$(find "$TORCH_NEURONX_NEFF_CACHE_DIR" -name '*.neff' -newermt "@$T0_B" -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+                    [ -z "$NEFF" ] && NEFF=$(find "$TORCH_NEURONX_NEFF_CACHE_DIR" -name '*.neff' -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+                    echo "BENCH PROFILE neff $NEFF ($(stat -c %s "$NEFF" 2>/dev/null) B)"
                     if [ -n "$NEFF" ]; then
-                      neuron-explorer view -n "$NEFF" -s "$NTFF" --output-format summary-json > "$BPROF/summary.json" 2> "$BPROF/view.log" || tail -3 "$BPROF/view.log"
+                      cp "$NEFF" "$BPROF/bench.neff"
+                      ( cd "$BPROF" && timeout 1200 neuron-explorer capture -n bench.neff -s bench.ntff --profile-nth-exec=2 --enable-dge-notifs \
+                          > capture.log 2>&1 ) || tail -5 "$BPROF/capture.log"
+                      echo "BENCH PROFILE ntff $(stat -c %s "$BPROF/bench.ntff" 2>/dev/null) B"
+                      neuron-explorer view -n "$BPROF/bench.neff" -s "$BPROF/bench.ntff" --output-format summary-json \
+                        > "$BPROF/summary.json" 2> "$BPROF/view.log" || tail -3 "$BPROF/view.log"
+                      neuron-explorer view -n "$BPROF/bench.neff" -s "$BPROF/bench.ntff" --output-format summary-text \
+                        > "$BPROF/summary.txt" 2>> "$BPROF/view.log" || true
                       python3 scripts/bench_summary.py "$BPROF/summary.json" || true
                     fi
                   fi
