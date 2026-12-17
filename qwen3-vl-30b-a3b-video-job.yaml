@@ -91,6 +91,7 @@ spec:
                   A24) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24" ;;
                   A24R) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; ABL=no_moe_allreduce ;;
                   A24E) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; ABL=no_experts ;;
+                  A24K) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24"; ABL=no_kernel ;;
                   P4) FLAGS="--compile --vision eager" ;;
                   P5) FLAGS="--compile --vision compile" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;

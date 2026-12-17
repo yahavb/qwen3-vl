@@ -388,6 +388,8 @@ def _moe_local(self, x, use_nki):
     _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
     n_exp = self.nk_gate_up.shape[0]
     aff = torch.zeros(x.shape[0], n_exp, dtype=torch.float32, device=x.device).scatter(1, index, weights.float())
+    if use_nki and _os.environ.get("QV_ABLATE", "") == "no_kernel":  # timing: router + affinities kept, kernel skipped
+        return (x.float() * aff.sum(-1, keepdim=True) * 0.5 + index.float().sum(-1, keepdim=True) * 1e-9).to(x.dtype)
     if use_nki:
         out = _selective_kernel()(x, self.nk_gate_up, self.nk_down, aff, index.to(torch.int32))
         return (out[0] if isinstance(out, (tuple, list)) else out).to(x.dtype)
