@@ -81,13 +81,20 @@ spec:
               echo "MODEL_DIR=$MODEL_DIR"
 
               t_mark "vllm serve: load + compile + warmup"
+              if [ "${PROFILE:-0}" = "1" ]; then
+                # Neuron runtime profile of a short decode (vllm-neuron NeuronProfiler), NTFFs on the node cache
+                PROF_DIR=/cache/vllm/profiles/$(date +%Y%m%d-%H%M%S); mkdir -p "$PROF_DIR"
+                PROFILE_ARGS="--profiler-config {\"profiler\":\"cuda\"}"
+                ADDITIONAL_CONFIG=$(python3 -c 'import json,sys; c=json.loads(sys.argv[1]); c["neuron_profiler"]={"output_dir": sys.argv[2], "neuron_cores": [0]}; print(json.dumps(c))' "$ADDITIONAL_CONFIG" "$PROF_DIR")
+                echo "PROFILE dir $PROF_DIR"
+              fi
               echo "════════ VLLM SERVE (TP=$TP_DEGREE, EP, text only) ════════"
               vllm serve "$MODEL_DIR" --served-model-name "$SERVED_NAME" \
                 --host 127.0.0.1 --port 8000 --dtype bfloat16 \
                 --tensor-parallel-size "$TP_DEGREE" --enable-expert-parallel \
                 --max-model-len "$MAX_MODEL_LEN" --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
                 --max-num-seqs "$MAX_NUM_SEQS" --no-enable-prefix-caching --no-async-scheduling \
-                --additional-config "$ADDITIONAL_CONFIG" ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/vllm_server.log) 2>&1 &
+                ${PROFILE_ARGS:-} --additional-config "$ADDITIONAL_CONFIG" ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/vllm_server.log) 2>&1 &
               SERVER=$!
               for _ in $(seq 1 720); do  # up to 2h for compile
                 curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1 && break
@@ -101,6 +108,14 @@ spec:
               echo "════════ TEXT CLIENT ════════"
               python3 scripts/sglang_text_client.py --url http://127.0.0.1:8000 --model "$SERVED_NAME" \
                 --max-tokens 256 --runs "$CLIENT_RUNS" --label vllm --dump /tmp/answers_vllm.json || echo "CLIENT FAILED"
+              if [ "${PROFILE:-0}" = "1" ]; then
+                t_mark "profile: one 64-token decode"
+                curl -sf -X POST http://127.0.0.1:8000/start_profile && echo "profile started"
+                curl -sf http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
+                  -d "{\"model\": \"$SERVED_NAME\", \"prompt\": \"The capital of France is\", \"max_tokens\": 64, \"temperature\": 0, \"ignore_eos\": true}" >/dev/null
+                curl -sf -X POST http://127.0.0.1:8000/stop_profile && echo "profile stopped"
+                sleep 20; find "$PROF_DIR" -type f | head -20; du -sh "$PROF_DIR"
+              fi
               if [ "${RUN_GSM8K:-0}" = "1" ]; then
                 t_mark "GSM8K ($GSM8K_N questions, few-shot, /v1/completions)"
                 echo "════════ GSM8K ════════"
@@ -160,6 +175,7 @@ spec:
             - {name: RUN_GSM8K, value: "1"}
             - {name: GSM8K_N, value: "100"}
             - {name: KEEP_ALIVE_S, value: "0"}
+            - {name: PROFILE, value: "0"}
             - name: HF_TOKEN
               valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
       volumes:
