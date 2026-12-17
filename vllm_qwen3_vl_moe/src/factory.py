@@ -45,19 +45,25 @@ def _fused_expert_loaders(moe) -> None:
     """Point a Qwen3MoeSparseMoeBlock's expert weights at the fused checkpoint tensors: this rank's experts
     [lo, lo + E_local) and its share of the intermediate dim (shard = rank % expert TP degree, as the stock loaders)."""
     lo, local, tp = moe.ep_rank * moe.num_local_experts, moe.num_local_experts, moe.tp_degree
-    rows, intermediate = moe.intermediate_size_per_rank, moe.intermediate_size_per_rank * moe.tp_degree
+    padded = moe.intermediate_size_per_rank
+    intermediate = getattr(moe, "real_moe_intermediate_size", padded * tp)
+    rows = intermediate // tp
+    pad = padded - rows  # zero columns/rows: silu(0) * 0 = 0 and zero down rows add nothing
     experts = slice(lo, lo + local)
 
     def gate_up(slices: list, rank: int) -> torch.Tensor:
-        # [E, H, 2I] -> [E_local, H, 2 * I / tp], gate columns first
+        # [E, H, 2I] -> [E_local, H, 2 * padded], gate columns first
         s = (rank % tp) * rows
-        return torch.cat([slices[0][experts, :, s:s + rows],
-                          slices[0][experts, :, intermediate + s:intermediate + s + rows]], dim=-1)
+        gate, up = slices[0][experts, :, s:s + rows], slices[0][experts, :, intermediate + s:intermediate + s + rows]
+        if pad:
+            gate, up = (torch.nn.functional.pad(t, (0, pad)) for t in (gate, up))
+        return torch.cat([gate, up], dim=-1)
 
     def down(slices: list, rank: int) -> torch.Tensor:
-        # [E, I, H] -> [E_local, I / tp, H]
+        # [E, I, H] -> [E_local, padded, H]
         s = (rank % tp) * rows
-        return slices[0][experts, s:s + rows, :]
+        out = slices[0][experts, s:s + rows, :]
+        return torch.nn.functional.pad(out, (0, 0, 0, pad)) if pad else out
 
     set_weight_loader(moe.gate_up_proj_weight, SafetensorsWeightLoader(transform=gate_up))
     set_weight_loader(moe.down_proj_weight, SafetensorsWeightLoader(transform=down))
@@ -65,7 +71,8 @@ def _fused_expert_loaders(moe) -> None:
 
 # opt-in: decode experts in moe_block_tkg's selective mode, each token reading only its top-k experts (not all E).
 # Selective mode indexes experts globally, so every expert must be local: no --enable-expert-parallel, and the kernel
-# needs the per-rank expert intermediate (768 / TP) to be a multiple of 128, i.e. TP 1 or 2 for this model.
+# needs the per-rank expert intermediate (768 / TP) to be a multiple of 128: at TP 4 / 8 / 16 it is zero-padded to the next
+# multiple (192 -> 256, 96 -> 128, 48 -> 128), which leaves the output unchanged and adds that much weight traffic.
 SELECTIVE_ENV = "QWEN3_VL_MOE_SELECTIVE_DECODE"
 
 
@@ -95,16 +102,19 @@ class Qwen3VLMoeTextModel(_Qwen3MoeModel):
     """The Qwen3-MoE BF16 model, read from a Qwen3-VL-MoE checkpoint."""
 
     def __init__(self, config):
+        real = getattr(config, "real_moe_intermediate_size", None)
         super().__init__(config)
         selective = os.environ.get(SELECTIVE_ENV, "0") == "1"
         for layer in self.model.layers:
+            if real:
+                layer.mlp.real_moe_intermediate_size = real
             _fused_expert_loaders(layer.mlp)
             if selective:
                 moe = layer.mlp
                 if moe.ep_degree != 1 or moe.intermediate_size_per_rank % 128:
                     raise ValueError(f"{SELECTIVE_ENV}=1 needs every expert local (no --enable-expert-parallel) and a "
                                      f"per-rank expert intermediate that is a multiple of 128 (got EP {moe.ep_degree}, "
-                                     f"{moe.intermediate_size_per_rank}): use TP 1 or 2")
+                                     f"{moe.intermediate_size_per_rank})")
                 moe.forward_decode = _selective_forward_decode(moe)
 
     def checkpoint_mappings(self) -> dict:
@@ -136,7 +146,20 @@ class Qwen3VLMoeForConditionalGeneration(_Qwen3MoeFactory):
                 max_model_len=vllm_config.model_config.max_model_len,
                 cache_dtype=vllm_config.cache_config.cache_dtype,
             )
-        return Qwen3VLMoeTextModel.from_configs(text, neuron_config)
+        if os.environ.get(SELECTIVE_ENV, "0") == "1":
+            real = int(text.moe_intermediate_size)
+            per_rank = -(-real // tp_size // 128) * 128 if real % tp_size == 0 else None
+            if per_rank is None:
+                raise ValueError(f"moe_intermediate_size {real} does not split over TP {tp_size}")
+            if per_rank * tp_size != real:
+                text.moe_intermediate_size = per_rank * tp_size
+                text.real_moe_intermediate_size = real
+        from qwen3_moe_neuron.config import Qwen3MoeConfig
+
+        config = Qwen3MoeConfig.from_configs(text, neuron_config)
+        # the dataclass drops unknown keys: carry the checkpoint's real expert width for the loaders
+        config.real_moe_intermediate_size = getattr(text, "real_moe_intermediate_size", None)
+        return Qwen3VLMoeTextModel(config)
 
     @classmethod
     def from_configs(cls, hf_config=None, neuron_config=None, *, text_neuron_config=None,
