@@ -132,7 +132,7 @@ spec:
                 python3 scripts/host_trace_summary.py "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" || true
                 mkdir -p /cache/reference && cp "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" "/cache/reference/host_rank0_${PLUGIN_SHA}.tsv" || true
               fi
-              if [ -n "${SGLANG_NEURON_PROFILE_RANKS:-}" ]; then
+              if [ -n "${SGLANG_NEURON_PROFILE_RANKS:-}${SGLANG_NEURON_PROFILE_SERVE_RANKS:-}" ]; then
                 echo "════════ DEVICE PROFILE (one execution of each program, TP0) ════════"
                 # one object on the node cache, analyzed by a pod with no device (scripts/profile_programs.sh)
                 PTAR=/cache/profile/vision_${PLUGIN_SHA}_$(date +%Y%m%d%H%M%S).tar

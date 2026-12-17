@@ -23,7 +23,22 @@ spec:
               cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
               echo "PROVENANCE repo: commit $(git rev-parse HEAD)"
               mkdir -p /tmp/prof && cp "/cache/profile/$PROFILE_TAR" /tmp/p.tar && tar -xf /tmp/p.tar -C /tmp/prof
-              bash scripts/profile_programs.sh /tmp/prof
+              SUMMARY_TEXT=1 bash scripts/profile_programs.sh /tmp/prof 2>&1 | grep -E "PROFILE|percent|total_time|matmul_instruction_count|_bytes" || true
+              NTFF=$(find /tmp/prof -name '*.ntff' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
+              NEFF=$(find /tmp/prof -name '*.neff' ! -name 'barrier*' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
+              if [ -n "$NTFF" ] && [ -n "$NEFF" ]; then
+                echo "PQ pair $NEFF + $NTFF"
+                timeout 2400 neuron-explorer view -n "$NEFF" -s "$NTFF" --output-format parquet --output-file /tmp/pq \
+                  --ignore-instruction-hierarchy --ignore-event-trace > /tmp/pq.log 2>&1 &
+                PQ=$!
+                for i in $(seq 1 450); do
+                  sleep 5
+                  [ -f /tmp/pq/Instruction.parquet ] && python3 -c "import pyarrow.parquet as p; assert p.read_table('/tmp/pq/Instruction.parquet').num_rows > 0" 2>/dev/null && break
+                  kill -0 $PQ 2>/dev/null || break
+                done
+                sleep 20; kill $PQ 2>/dev/null || true
+                python3 scripts/pq_ops.py /tmp/pq || tail -5 /tmp/pq.log
+              fi
               for S in $(find /tmp/prof -name ntrace.pb -printf '%h\n'); do
                 echo "SYSTRACE session $S"
                 timeout 2400 neuron-explorer view -d "$S" --output-format parquet --output-file /tmp/sys_pq --ingest-only > /tmp/sys.log 2>&1 || tail -5 /tmp/sys.log
