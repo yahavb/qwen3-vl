@@ -225,7 +225,7 @@ spec:
             - {name: SGLANG_NEURON_HOST_TRACE_SPANS, value: "sglang_neuron.models.qwen3_vl_moe.vision.VisionEncoder.run,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.build_model_inputs,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.run_prefill"}
             - {name: GATE_TOKENS, value: "128"}
             - {name: BENCH_C, value: "1 6 13"}
-            - {name: BENCH_REQUESTS, value: "3"}
+            - {name: BENCH_REQUESTS, value: "8"}
             - {name: BENCH_TOKENS, value: "256"}
             # the CPU reference runs in its own CPU-only job (no Neuron devices held); 1 runs it here after the server
             - {name: RUN_REFERENCE, value: "0"}
