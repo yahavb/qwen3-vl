@@ -75,16 +75,20 @@ def _hybrid_kernel():
     return kernel
 
 
-def moe_hybrid(x, gate_up, down, affinities, real):
-    from sglang_neuron.backend.stack import wrap_nki
-    from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
+# defined outside the traced function: dynamo refuses to trace the kernel's creation
+from sglang_neuron.backend.stack import wrap_nki
+from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
 
+HYBRID = _hybrid_kernel()
+
+
+def moe_hybrid(x, gate_up, down, affinities, real):
     tpid, b2e, conditions = build_blockwise_mapping(affinities, num_local_experts=gate_up.shape[0],
                                                     num_experts_per_token=TOP_K, block_size=HYB_BLOCK, moe_group=None,
                                                     tp_degree=1, padding_mask=real)
     # [N + 1]: the loop runs to the count of filled blocks, which the mapping puts first; the last entry is 0
     conditions = torch.cat([conditions, conditions.new_zeros(1)])
-    return wrap_nki(_hybrid_kernel())[2](conditions, x, affinities.to(x.dtype).reshape(-1, 1), gate_up, down,
+    return wrap_nki(HYBRID)[2](conditions, x, affinities.to(x.dtype).reshape(-1, 1), gate_up, down,
                                          tpid, b2e.reshape(-1, 1))
 
 
@@ -108,7 +112,9 @@ for name in a.cases.split(","):
         with stack.compile_scope(COMPILER_ARGS):
             fn(*args).cpu()
     except Exception as err:  # one case's failure must not cost the others
-        print(f"MOEBENCH {name}: FAILED {type(err).__name__}: {str(err)[:300]}")
+        import traceback
+        print(f"MOEBENCH {name}: FAILED {type(err).__name__}: {str(err)[:1200]}")
+        traceback.print_exc(limit=-6)
         continue
     built = time.time() - t0
     check = {}

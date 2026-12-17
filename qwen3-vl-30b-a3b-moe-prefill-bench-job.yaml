@@ -54,7 +54,7 @@ spec:
             - {name: BRANCH, value: "vision"}
             - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
             - {name: PLUGIN_BRANCH, value: "vision"}
-            - {name: CASES, value: "hyb_cur512_1,hyb_cur2048_1401,hyb_ep4tp4_2048_1401,hyb_ep4tp4_512_87,ep4tp4_512_87,hyb_ep16_2048_1401"}
+            - {name: CASES, value: "hyb_cur512_1,hyb_cur2048_1401,hyb_ep4tp4_2048_1401,hyb_ep4tp4_512_87,hyb_ep16_2048_1401"}
       volumes:
         - name: node-cache
           hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
