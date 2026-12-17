@@ -220,8 +220,12 @@ def _logits_local(model, hidden):
     from torch.distributed import _functional_collectives as fc
 
     logits = F.linear(hidden[:, -1], model.qv_lm_w).float()  # [1, V / world]
-    v1, i1 = logits.max(dim=-1, keepdim=True)
-    v2 = logits.scatter(1, i1, float("-inf")).max(dim=-1, keepdim=True).values
+    if _os.environ.get("QV_LOGITS_LOCAL_TOPK", "0") == "1":  # the shard's top-2 by topk (as the stock path)
+        t = logits.topk(2, dim=-1)
+        v1, v2, i1 = t.values[:, :1], t.values[:, 1:], t.indices[:, :1]
+    else:
+        v1, i1 = logits.max(dim=-1, keepdim=True)
+        v2 = logits.scatter(1, i1, float("-inf")).max(dim=-1, keepdim=True).values
     loc = torch.cat([v1, v2, (i1 + model.qv_lm_off).float()], dim=-1)  # [1, 3]; ids < 2^24: exact in fp32
     allv = fc.all_gather_tensor(loc, 0, torch.distributed.group.WORLD)  # [world, 3], rank order = vocab order
     best = allv[:, 0].argmax().view(1, 1)  # first max: the lowest vocab id on ties, as a global argmax
