@@ -1,4 +1,12 @@
-"""In-trace swap for nkilib attention_block_tkg (QV_ATTN_HWDGE=1): its QKV and O-projection weight loads on the
+"""In-trace swaps for nkilib attention_block_tkg.
+
+QV_ATTN_QKV_ICOL=1: the QKV projection on nkilib's I-column-tiled path (enabled upstream only for H == 3072). The
+default H-tiled path packs 4 H chunks side by side in the PE array (32-column tiles) and must then add the 4 partial
+sums: 4 x 5 single-partition vector adds of 512 columns, ~0.6 us each, read from PSUM, on the critical path (the
+chained single-core profile: vector TENSOR_TENSOR the top engine op, ~15 us a layer). The I-tiled path packs 4 output
+column tiles instead: same input, different outputs, no reduction.
+
+QV_ATTN_HWDGE=1: its QKV and O-projection weight loads on the
 hardware DMA queues instead of the software (GpSimd-driven) ones.
 
 Why: the single-core profile of the fused kernel at the TP2 shapes (H=2048, 16 q / 2 kv heads) shows 466 of 479 MB
@@ -55,5 +63,41 @@ def hwdge_weight_loads():
               flush=True)
 
 
+def icol_enabled() -> bool:
+    return os.environ.get("QV_ATTN_QKV_ICOL", "0") == "1"
+
+
+@contextlib.contextmanager
+def qkv_i_column_tiling():
+    import importlib
+
+    qkv_mod = importlib.import_module("nkilib.core.qkv.qkv_tkg")
+    orig = qkv_mod._validate_and_create_config
+    seen = []
+
+    def patched(*args, **kwargs):
+        cfg = orig(*args, **kwargs)
+        if not cfg.use_I_column_tiling:
+            f = cfg.array_tiling_factor
+            cfg.use_I_column_tiling = True
+            # the same i_tile rule as upstream's I-tiled branch
+            cfg.i_tile_size = cfg.I // f if cfg.I <= qkv_mod.F_MAX * f else qkv_mod.F_MAX
+            cfg.i_block_size = qkv_mod.NUM_PSUM_BANKS * cfg.i_tile_size
+        seen.append((cfg.H, cfg.I, cfg.array_tiling_factor, cfg.i_tile_size))
+        return cfg
+
+    qkv_mod._validate_and_create_config = patched
+    try:
+        yield
+    finally:
+        qkv_mod._validate_and_create_config = orig
+        print(f"ATTN QKV ICOL traced: {len(seen)} config(s) (H, I, array factor, i_tile) {sorted(set(seen))}", flush=True)
+
+
 def maybe():
-    return hwdge_weight_loads() if enabled() else contextlib.nullcontext()
+    stack = contextlib.ExitStack()
+    if icol_enabled():
+        stack.enter_context(qkv_i_column_tiling())
+    if enabled():
+        stack.enter_context(hwdge_weight_loads())
+    return stack

@@ -155,7 +155,7 @@ per_us = (time.time() - t0) / args.iters / L * 1e6
 w_bytes = (H * NQKV + QH * D * H) * 2
 kv_bytes = 2 * KH * (POS + 1) * D * 2
 floor_us = (w_bytes + kv_bytes) / (args.hbm_tbs * 1e12) * 1e6
-tag = args.path + (",QV_ATTN_HWDGE" if os.environ.get("QV_ATTN_HWDGE") == "1" else "")
+tag = ",".join([args.path] + [k for k in ("QV_ATTN_HWDGE", "QV_ATTN_QKV_ICOL") if os.environ.get(k) == "1"])
 print(f"BENCH attn_tkg [{tag}] H={H} qh={QH} kvh={KH} d={D} S={S} pos={POS}: {per_us:.1f} us/layer over {L} "
       f"layers x {args.iters} iters; reads {(w_bytes + kv_bytes) / 1e6:.1f} MB -> "
       f"{(w_bytes + kv_bytes) / per_us / 1e6:.3f} TB/s; floor {floor_us:.1f} us at {args.hbm_tbs} TB/s "
