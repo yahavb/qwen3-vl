@@ -74,6 +74,12 @@ def _fused_expert_loaders(moe) -> None:
 # needs the per-rank expert intermediate (768 / TP) to be a multiple of 128: at TP 4 / 8 / 16 it is zero-padded to the next
 # multiple (192 -> 256, 96 -> 128, 48 -> 128), which leaves the output unchanged and adds that much weight traffic.
 SELECTIVE_ENV = "QWEN3_VL_MOE_SELECTIVE_DECODE"
+# pad the per-rank expert intermediate to a multiple of this (1 = no padding; SGLang runs this kernel unpadded at 96)
+ALIGN_ENV = "QWEN3_VL_MOE_INTERMEDIATE_ALIGN"
+
+
+def _align() -> int:
+    return int(os.environ.get(ALIGN_ENV, "128"))
 
 
 def _selective_forward_decode(moe):
@@ -111,9 +117,9 @@ class Qwen3VLMoeTextModel(_Qwen3MoeModel):
             _fused_expert_loaders(layer.mlp)
             if selective:
                 moe = layer.mlp
-                if moe.ep_degree != 1 or moe.intermediate_size_per_rank % 128:
+                if moe.ep_degree != 1 or moe.intermediate_size_per_rank % _align():
                     raise ValueError(f"{SELECTIVE_ENV}=1 needs every expert local (no --enable-expert-parallel) and a "
-                                     f"per-rank expert intermediate that is a multiple of 128 (got EP {moe.ep_degree}, "
+                                     f"per-rank expert intermediate that is a multiple of {_align()} (got EP {moe.ep_degree}, "
                                      f"{moe.intermediate_size_per_rank})")
                 moe.forward_decode = _selective_forward_decode(moe)
 
@@ -148,7 +154,7 @@ class Qwen3VLMoeForConditionalGeneration(_Qwen3MoeFactory):
             )
         if os.environ.get(SELECTIVE_ENV, "0") == "1":
             real = int(text.moe_intermediate_size)
-            per_rank = -(-real // tp_size // 128) * 128 if real % tp_size == 0 else None
+            per_rank = -(-real // tp_size // _align()) * _align() if real % tp_size == 0 else None
             if per_rank is None:
                 raise ValueError(f"moe_intermediate_size {real} does not split over TP {tp_size}")
             if per_rank * tp_size != real:

@@ -74,7 +74,7 @@ spec:
 
               t_mark "model download"
               # one compile cache per layout: a restored precompile package from another layout fails with "NEFF ... neither on disk"
-              export VLLM_CACHE_ROOT="$VLLM_CACHE_ROOT/tp${TP_DEGREE}-sel${QWEN3_VL_MOE_SELECTIVE_DECODE:-0}-len${MAX_MODEL_LEN}"
+              export VLLM_CACHE_ROOT="$VLLM_CACHE_ROOT/tp${TP_DEGREE}-sel${QWEN3_VL_MOE_SELECTIVE_DECODE:-0}-len${MAX_MODEL_LEN}-al${QWEN3_VL_MOE_INTERMEDIATE_ALIGN:-128}"
               mkdir -p "$HF_HOME" "$VLLM_CACHE_ROOT" "$NKI_COMPILE_CACHE_URL"
               for d in nki-trace-cache-uid0 nki-intermediate-cache; do
                 mkdir -p "/cache/vllm/var_tmp/$d" && rm -rf "/var/tmp/$d" && ln -s "/cache/vllm/var_tmp/$d" "/var/tmp/$d"
