@@ -45,9 +45,11 @@ from nkilib.core.moe.moe_tkg.moe_tkg_utils import (
 from nkilib.core.moe.moe_tkg.projection_utils import input_norm_load, transpose_store
 
 import os
+import sys
 
 from qwen3_vl_moe_text_neuron.fused_gate_up import (
     real_I,
+    batched_experts_t1,
     down_psum_banks,
     fused_gate_up_swap,
     noswap_down_accumulate,
@@ -270,8 +272,41 @@ def _selective_expert_moe_tkg(
             )
             down_acc = down_psum_banks(dims, sbm, f"T{global_token_idx}_fdn_acc")
 
+        batched = os.environ.get("QWEN3_VL_MOE_BATCHED_EXPERTS", "0") == "1" and noswap_down and fused_gate_up
+
+        print(f"KMM selective trace: fused={int(fused_gate_up)} noswap={int(noswap_down)} batched={int(batched)}",
+
+              file=sys.stderr, flush=True)
+
+        if batched:
+
+            batched_experts_t1(
+
+                hidden=input_sb.slice(dim=1, start=global_token_idx, end=global_token_idx + 1),
+
+                expert_idx=expert_idx,
+
+                token_idx=global_token_idx,
+
+                gate_up_all=initial_gate_proj_weights,
+
+                down_all=initial_down_proj_weights,
+
+                affinity=expert_affinity_sb,
+
+                acc=down_acc,
+
+                params=params,
+
+                dims=dims,
+
+                sbm=sbm,
+
+            )
+
         sbm.open_scope(interleave_degree=memory_safe_degree)
-        for expert_k_idx in range(dims.K):
+
+        for expert_k_idx in range(0 if batched else dims.K):
             sbm.set_name_prefix(f"T{global_token_idx}_K{expert_k_idx}_")
             # Gate Up projection
 
