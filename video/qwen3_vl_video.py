@@ -194,8 +194,40 @@ def _logits(model, hidden):
     if hidden.shape[1] == 1 and _os.environ.get("QV_ABLATE", "") == "no_logits":  # timing: lm_head + top-2 skipped
         v = hidden[:, -1, :1].float()
         return (v * 0).long(), v
+    if hidden.shape[1] == 1 and getattr(model, "qv_lm_w", None) is not None:
+        return _logits_local(model, hidden)
     top = model.lm_head(hidden[:, -1:])[:, -1].float().topk(2, dim=-1)
     return top.indices[:, :1], top.values[:, :1] - top.values[:, 1:]
+
+
+def setup_local_logits(model):
+    """QV_LOGITS_LOCAL=1 (decode): each rank's lm_head vocab shard, its top-2 on the rank, 3 numbers exchanged.
+    Stock (colwise lm_head, gathered output): the full [1, 151936] logits gathered, then top-2 over all of them in
+    the graph: ~0.83 ms a step (24-layer ablation), against a ~0.25 ms read of the rank's 311 MB shard."""
+    import torch.distributed as dist
+
+    w = model.lm_head.weight.detach()
+    w = w.to_local() if hasattr(w, "to_local") else w
+    world, rank = dist.get_world_size(), dist.get_rank()
+    vocab = model.config.text_config.vocab_size
+    if w.shape[0] * world != vocab:
+        return False
+    model.qv_lm_w, model.qv_lm_off = w.contiguous(), rank * w.shape[0]
+    return True
+
+
+def _logits_local(model, hidden):
+    from torch.distributed import _functional_collectives as fc
+
+    logits = F.linear(hidden[:, -1], model.qv_lm_w).float()  # [1, V / world]
+    v1, i1 = logits.max(dim=-1, keepdim=True)
+    v2 = logits.scatter(1, i1, float("-inf")).max(dim=-1, keepdim=True).values
+    loc = torch.cat([v1, v2, (i1 + model.qv_lm_off).float()], dim=-1)  # [1, 3]; ids < 2^24: exact in fp32
+    allv = fc.all_gather_tensor(loc, 0, torch.distributed.group.WORLD)  # [world, 3], rank order = vocab order
+    best = allv[:, 0].argmax()  # first max: the lowest vocab id on ties, as a global argmax
+    nxt = allv[best, 2].long().view(1, 1)
+    top2 = torch.cat([allv[:, 0], allv[:, 1]]).topk(2).values
+    return nxt, (top2[0] - top2[1]).view(1, 1)
 
 
 def make_step(model, compile=False):

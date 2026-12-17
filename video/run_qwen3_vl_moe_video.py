@@ -115,6 +115,10 @@ if rank0:
 text_ids, vid_pos, pos4 = text_ids.to(dev), vid_pos.to(dev), pos4.to(dev)
 if args.compile:
     torch.compiler.set_default_backend("neuron")
+if os.environ.get("QV_LOGITS_LOCAL", "0") == "1":
+    ok = qv.setup_local_logits(model)
+    if rank0:
+        print(f"LOGITS local top-2 per vocab shard: {ok}")
 step = qv.make_step(model, compile=args.compile)
 mm_prefill = qv.make_prefill(model, compile=args.compile)
 vision = qv.make_vision(model, pv, grid.to(dev), compile=args.vision == "compile")
