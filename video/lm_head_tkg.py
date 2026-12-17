@@ -10,6 +10,8 @@ Why: the compiled stock GEMV keeps the token stationary and streams the 311 MB s
 - each group's PSUM bank is copied to SBUF in one 128-lane copy and its 4 rows DMA'd to the output.
 """
 
+import os
+
 import nki.isa as nisa
 import nki.language as nl
 
@@ -49,4 +51,8 @@ def lm_head_tkg(x, w_t):
         for q in range(nq):
             cw = min(C, gw - q * C)
             nisa.dma_copy(dst=out[0:1, g0 + q * C:g0 + q * C + cw], src=st[QW * q:QW * q + 1, 0:cw])
+    if os.environ.get("QV_LM_BARRIER", "0") == "1" and n_prgs > 1:
+        # each core writes half of the shared output: without a core barrier the reader can run before the other
+        # core's half lands (the same race nkilib's tail megakernel notes for shared_hbm at LNC=2)
+        nisa.core_barrier(out, (0, 1))
     return out
