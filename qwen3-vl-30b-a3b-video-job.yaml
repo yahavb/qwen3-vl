@@ -22,6 +22,14 @@ spec:
       restartPolicy: Never
       nodeSelector:
         node-type: trn3-dev1
+      # /cache is a per-node hostPath: prefer the node that holds this branch's compile cache (soft: any trn3 works).
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - {key: kubernetes.io/hostname, operator: In, values: [ip-192-168-192-22.us-east-2.compute.internal]}
       resourceClaims:
         - name: neuron
           resourceClaimTemplateName: m-lnc2
