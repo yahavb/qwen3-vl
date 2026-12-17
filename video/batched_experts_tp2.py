@@ -19,6 +19,8 @@ from nkilib.core.utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type
 
 
 def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, affinity, acc, params, dims, sbm):
+    import os as _os
+
     H0, I, H1s, K, Hs, n = dims.H0, dims.I, dims.H1_shard, dims.K, dims.H_per_shard, dims._psum_fmax
     P0 = dims._pmax
     W = 2 * I
@@ -28,7 +30,7 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
     kernel_assert(H0 * H1s == Hs, "batched experts expects H_per_shard = H0 * H1_shard")
     n_acc = len(acc)
     G = max(1, ((dims._psum_bmax - n_acc - 1) * n) // W)  # experts a group: gate/up banks + 1 transpose bank fit
-    G = min(G, K)
+    G = min(G, K, int(_os.environ.get("QV_BX_G", str(G))))  # experts a group (QV_BX_G caps it)
     n_gu_banks = div_ceil(G * W, n)
     kernel_assert(n_gu_banks + 1 + n_acc <= dims._psum_bmax, f"PSUM: {n_gu_banks} + 1 + {n_acc} banks")
     prefix = sbm.get_name_prefix()
@@ -40,8 +42,6 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
 
     # weights load per group of G experts into one of n_buf buffer sets (all K at once overflows SBUF: 8 x 18 KB a
     # partition); with 2 sets the next group's loads overlap this group's compute
-    import os as _os
-
     n_buf = int(_os.environ.get("QV_BX_BUFS", "2"))
     off = dims.H1_offset * H0
     bufs = []
@@ -92,7 +92,9 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
             for k in ks:
                 dn_load(k)
 
-    load(0)
+    for s_i in range(n_buf - 1 if n_buf > 1 else 1):  # the first n_buf - 1 groups before any compute
+        if s_i * G < K and (s_i == 0 or _os.environ.get("QV_BX_COMPUTE_ONLY", "0") != "1"):
+            load(s_i * G)
     h1_dim = dims.hidden_layout.get_h1_dim()
     first_down = True
     if _os.environ.get("QV_BX_LOADS_ONLY", "0") == "1":
@@ -114,8 +116,15 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
         return
     for k0 in range(0, K, G):
         g = min(G, K - k0)
-        if n_buf > 1 and k0 + G < K:
-            load(k0 + G)
+        compute_only = _os.environ.get("QV_BX_COMPUTE_ONLY", "0") == "1"  # timing: only group 0 is loaded
+        if compute_only and k0 > 0:
+            for e in range(g):
+                gu_w[k0 + e], dn_w[k0 + e] = gu_w[e], dn_w[e]
+        elif n_buf > 1 and k0 + G < K and not compute_only:
+            # every set ahead: groups k0+G .. k0+(n_buf-1)*G (the first n_buf-1 are loaded before the loop)
+            nxt = k0 + (n_buf - 1) * G
+            if nxt < K:
+                load(nxt)
         gu_ps = [psum((P0, n), b, f"bx_gu_ps{k0}_{b}") for b in range(div_ceil(g * W, n))]
         # gate/up: [1, g * 2I]; expert e's columns [e * W, (e + 1) * W) cut at bank boundaries
         pieces = []
@@ -174,5 +183,5 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
                                    dn_w[k0 + e][t].slice(dim=1, start=c * n, end=c * n + size),
                                    accumulate=not first_down)
                 first_down = False
-        if n_buf == 1 and k0 + G < K:
+        if n_buf == 1 and k0 + G < K and _os.environ.get("QV_BX_COMPUTE_ONLY", "0") != "1":
             load(k0 + G)
