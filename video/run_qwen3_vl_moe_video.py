@@ -124,10 +124,14 @@ if os.environ.get("QV_LOGITS_LOCAL", "0") == "1":
         for trial in range(3):
             hh = (torch.randn(1, 1, model.config.text_config.hidden_size) * 2.0).to(model.dtype).to(dev)
             a_i, a_m = qv._logits_local(model, hh)
-            w_save, model.qv_lm_w = model.qv_lm_w, None
-            wt_save, model.qv_lm_wt = getattr(model, "qv_lm_wt", None), None
-            b_i, b_m = qv._logits(model, hh)
-            model.qv_lm_w, model.qv_lm_wt = w_save, wt_save
+            if getattr(model, "qv_lm_wt", None) is not None:  # kernel vs the same weights in torch (fp32)
+                model.qv_lm_ref = True
+                b_i, b_m = qv._logits_local(model, hh)
+                model.qv_lm_ref = False
+            else:
+                w_save, model.qv_lm_w = model.qv_lm_w, None
+                b_i, b_m = qv._logits(model, hh)
+                model.qv_lm_w = w_save
             if rank0:
                 print(f"LOGITS CHECK {trial}: local id {a_i.item()} margin {a_m.item():.4f} | stock id {b_i.item()} "
                       f"margin {b_m.item():.4f}")

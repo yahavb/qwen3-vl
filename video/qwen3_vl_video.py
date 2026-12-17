@@ -194,6 +194,8 @@ def _logits(model, hidden):
     if hidden.shape[1] == 1 and _os.environ.get("QV_ABLATE", "") == "no_logits":  # timing: lm_head + top-2 skipped
         v = hidden[:, -1, :1].float()
         return (v * 0).long(), v
+    if getattr(model, "qv_lm_wt", None) is not None:  # QV_LOGITS_NKI: prefill too (the stock weight is freed)
+        return _logits_local(model, hidden)
     if hidden.shape[1] == 1 and getattr(model, "qv_lm_w", None) is not None:
         return _logits_local(model, hidden)
     top = model.lm_head(hidden[:, -1:])[:, -1].float().topk(2, dim=-1)
@@ -214,7 +216,16 @@ def setup_local_logits(model):
         return False
     model.qv_lm_w, model.qv_lm_off = w.contiguous(), rank * w.shape[0]
     if _os.environ.get("QV_LOGITS_NKI", "0") == "1":
-        model.qv_lm_wt = w.t().contiguous()  # [H, V / world] for the kernel's weight streams (+0.29 GiB a rank)
+        # [H, V / world] for the kernel's weight streams; the stock [V / world, H] copy is freed (no HBM to spare)
+        model.qv_lm_wt = w.t().contiguous()
+        model.qv_lm_w = None
+        del w
+        model.lm_head.weight = None
+        import gc
+
+        gc.collect()
+        if hasattr(torch.neuron, "empty_cache"):
+            torch.neuron.empty_cache()
     return True
 
 
@@ -233,9 +244,11 @@ def _lm_head_kernel():
 def _logits_local(model, hidden):
     from torch.distributed import _functional_collectives as fc
 
-    if getattr(model, "qv_lm_wt", None) is not None:  # QV_LOGITS_NKI: the shard's GEMV in video/lm_head_tkg.py
-        logits = _lm_head_kernel()(hidden[:, -1].contiguous(), model.qv_lm_wt)
+    if getattr(model, "qv_lm_wt", None) is not None and not getattr(model, "qv_lm_ref", False):
+        logits = _lm_head_kernel()(hidden[:, -1].contiguous(), model.qv_lm_wt)  # video/lm_head_tkg.py
         logits = logits[0] if isinstance(logits, (tuple, list)) else logits
+    elif getattr(model, "qv_lm_wt", None) is not None:  # reference for the check: the same weights in torch
+        logits = (hidden[:, -1].float() @ model.qv_lm_wt.float())
     else:
         logits = F.linear(hidden[:, -1], model.qv_lm_w).float()  # [1, V / world]
     if _os.environ.get("QV_LOGITS_LOCAL_TOPK", "0") == "1":  # the shard's top-2 by topk (as the stock path)
@@ -351,9 +364,10 @@ def to_tp_experts(model):
         layer.mlp.nk_down = full_dn[:, :, s:s + rows].transpose(1, 2).contiguous()  # [E, r, H]
         del full_dn
         del ex.gate_up_proj, ex.down_proj  # free the EP copies
-        w = layer.mlp.gate.weight.detach()
-        w = w.to_local() if hasattr(w, "to_local") else w
-        layer.mlp.nk_router_w = w.t().contiguous()  # [H, E], for QV_MOE_NKI_ROUTER
+        if _os.environ.get("QV_MOE_NKI_ROUTER", "0") == "1":  # only then: the full model is at the HBM edge (a
+            w = layer.mlp.gate.weight.detach()  # copy a layer left too little for the NEFF loads: NRT_RESOURCE)
+            w = w.to_local() if hasattr(w, "to_local") else w
+            layer.mlp.nk_router_w = w.t().contiguous()  # [H, E]
         layer.mlp.nk_top_k = int(model.config.text_config.num_experts_per_tok)
         layer.mlp.forward = _tp_moe_forward.__get__(layer.mlp)
     del gu, dn
