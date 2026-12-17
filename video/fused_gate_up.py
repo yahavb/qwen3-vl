@@ -96,6 +96,9 @@ def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=No
     return tiles
 
 
+ACC_QUADS = 1  # set at trace time by batched_experts_tp2 (QV_BX_PACK)
+
+
 def down_psum_banks(dims, sbm, name):
     """The [1, H_per_shard] fp32 PSUM accumulator for one token's down projection (summed over its K experts)."""
     n = dims._psum_fmax
@@ -152,6 +155,9 @@ def noswap_down_store(acc, out_view, dims, sbm):
     for c in range(len(acc)):
         size = min(n, Hs - c * n)
         nisa.tensor_copy(dst=stage.slice(dim=1, start=c * n, end=c * n + size), src=acc[c][0:1, 0:size])
+        for q in range(1, ACC_QUADS):  # video branch: the packed batched down's quadrant rows
+            st = stage.slice(dim=1, start=c * n, end=c * n + size)
+            nisa.tensor_tensor(dst=st, data1=st, data2=acc[c][nl.ds(32 * q, 1), 0:size], op=nl.add)
     tp = nl.ndarray(
         (H0, H1s),
         dtype=nl.float32,

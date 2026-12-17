@@ -97,6 +97,12 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
             load(s_i * G)
     h1_dim = dims.hidden_layout.get_h1_dim()
     first_down = True
+    pack = _os.environ.get("QV_BX_PACK", "0") == "1"
+    QD, QW = 4, 32  # quadrants, columns a quadrant (T = 1)
+    down_seen = set()
+    import fused_gate_up as _fgu
+
+    _fgu.ACC_QUADS = QD if pack else 1  # noswap_down_store sums acc rows 0/32/64/96
     if _os.environ.get("QV_BX_LOADS_ONLY", "0") == "1":
         # timing only (wrong output): the same weight loads, no compute; one tiny matmul per group keeps each load
         # consumed and acc written
@@ -136,16 +142,30 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
                 size = min(W - c, n - o)
                 pieces.append((e, c, size, b, o))
                 c += size
-        for h1 in range(H1s):
-            x = hidden.select(dim=h1_dim, index=h1)  # [H0, 1]
-            for e, c, size, b, o in pieces:
-                nisa.nc_matmul(gu_ps[b][0:1, o:o + size], x,
-                               gu_w[k0 + e].select(dim=1, index=h1).slice(dim=1, start=c, end=c + size),
-                               accumulate=(h1 > 0))
+        if pack:
+            # QV_BX_PACK: four H tiles side by side in the PE array (32-column quadrants, PSUM rows 0/32/64/96),
+            # as nkilib's column tiling; quadrant q accumulates H tiles q, q+4, ...; rows summed after
+            for hq in range(0, H1s, QD):
+                for e, c, size, b, o in pieces:
+                    for q in range(min(QD, H1s - hq)):
+                        h1 = hq + q
+                        nisa.nc_matmul(gu_ps[b][nl.ds(QW * q, 1), o:o + size], hidden.select(dim=h1_dim, index=h1),
+                                       gu_w[k0 + e].select(dim=1, index=h1).slice(dim=1, start=c, end=c + size),
+                                       tile_position=(0, QW * q), tile_size=(H0, QW), accumulate=(hq > 0))
+        else:
+            for h1 in range(H1s):
+                x = hidden.select(dim=h1_dim, index=h1)  # [H0, 1]
+                for e, c, size, b, o in pieces:
+                    nisa.nc_matmul(gu_ps[b][0:1, o:o + size], x,
+                                   gu_w[k0 + e].select(dim=1, index=h1).slice(dim=1, start=c, end=c + size),
+                                   accumulate=(h1 > 0))
         gu = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_gu{k0}", buffer=nl.sbuf, align=4)
         for b in range(len(gu_ps)):
             lo, hi = b * n, min(g * W, (b + 1) * n)
             nisa.tensor_copy(dst=gu[0:1, lo:hi], src=gu_ps[b][0:1, 0:hi - lo])
+            for q in range(1, min(QD, H1s) if pack else 1):
+                nisa.tensor_tensor(dst=gu[0:1, lo:hi], data1=gu[0:1, lo:hi], data2=gu_ps[b][nl.ds(QW * q, 1), 0:hi - lo],
+                                   op=nl.add)
         if dims.num_shards > 1:
             recv = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_recv{k0}", buffer=nl.sbuf, align=4)
             nisa.sendrecv(src=gu, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id),
@@ -173,15 +193,31 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
         act_t = sbm.alloc_stack((P0, g * nI), dtype=down_all.dtype, name=f"bx_act_t{k0}", buffer=nl.sbuf)
         nisa.tensor_copy(dst=act_t, src=tp)
 
-        for e in range(g):
-            for t in range(nI):
-                rows = min(P0, I - t * P0)
-                j = e * nI + t
+        if pack:
+            # down: each (expert, I tile) contraction piece in quadrant (piece number % 4) of acc's PSUM rows
+            pcs = [(e, t) for e in range(g) for t in range(nI)]
+            for p0 in range(0, len(pcs), QD):
                 for c in range(n_acc):
                     size = min(n, Hs - c * n)
-                    nisa.nc_matmul(acc[c][0:1, 0:size], act_t[0:rows, j:j + 1],
-                                   dn_w[k0 + e][t].slice(dim=1, start=c * n, end=c * n + size),
-                                   accumulate=not first_down)
-                first_down = False
+                    for q, (e, t) in enumerate(pcs[p0:p0 + QD]):
+                        rows = min(P0, I - t * P0)
+                        j = e * nI + t
+                        nisa.nc_matmul(acc[c][nl.ds(QW * q, 1), 0:size], act_t[0:rows, j:j + 1],
+                                       dn_w[k0 + e][t].slice(dim=1, start=c * n, end=c * n + size),
+                                       tile_position=(0, QW * q), tile_size=(rows, QW),
+                                       accumulate=(q in down_seen))
+                for q in range(min(QD, len(pcs) - p0)):
+                    down_seen.add(q)
+        else:
+            for e in range(g):
+                for t in range(nI):
+                    rows = min(P0, I - t * P0)
+                    j = e * nI + t
+                    for c in range(n_acc):
+                        size = min(n, Hs - c * n)
+                        nisa.nc_matmul(acc[c][0:1, 0:size], act_t[0:rows, j:j + 1],
+                                       dn_w[k0 + e][t].slice(dim=1, start=c * n, end=c * n + size),
+                                       accumulate=not first_down)
+                    first_down = False
         if n_buf == 1 and k0 + G < K and _os.environ.get("QV_BX_COMPUTE_ONLY", "0") != "1":
             load(k0 + G)
