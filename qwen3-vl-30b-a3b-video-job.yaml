@@ -142,6 +142,8 @@ spec:
                 echo "████ RUNG $RUNG  flags: $FLAGS ████"
                 PROF_ENV=""
                 RUNG_TOKENS="$MAX_NEW_TOKENS"
+                # A24*: 24-layer timing runs (meaningless answers), 64 new tokens is enough for the per-step time
+                [ "${RUNG:0:3}" = "A24" ] && RUNG_TOKENS=64
                 if [ "${RUNG:0:1}" = "D" ]; then
                   SYSTRACE=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$SYSTRACE"; echo "PROFILE dir $SYSTRACE"
                   PROF_ENV="NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=0 NEURON_RT_INSPECT_DEVICE_PROFILE=1 NEURON_RT_INSPECT_OUTPUT_DIR=$SYSTRACE"
