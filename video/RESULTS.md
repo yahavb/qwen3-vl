@@ -33,5 +33,6 @@ collectives. Fixed per step about 1.03 ms, of which the output projection plus t
    134.27 tok/s, TTFT 0.907 s, but the answer drifts about 60 tokens in ("a serene beach scene" vs "a body of
    water"). In the bench its logits are bit-identical to the stock compiled projection. Inside one compiled graph next to the
    stock projection (24 layers), it gives a different top-1 or margin on almost every step, so the in-graph output
-   is not ordered with its readers (a sync hazard), not a math error.
-   Not landed.
+   is not ordered with its readers (a sync hazard), not a math error. A core barrier on the shared output
+   (QV_LM_BARRIER=1, rung V5XAGB) did not help: 134.28 tok/s, TTFT 0.639 s, vision 0.081 s, the same drifted answer
+   and margins, so the in-graph difference is not the cross-core write race. Unexplained. Not landed.
