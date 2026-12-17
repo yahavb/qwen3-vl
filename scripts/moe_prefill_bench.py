@@ -19,8 +19,16 @@ import torch
 
 H, EXPERTS, TOP_K, INTER, LAYERS = 2048, 128, 8, 768, 48
 WINDOW, WINDOWS = 10, 7
-# name: (local experts, intermediate columns per expert, tokens in the chunk, real tokens)
+# name: (local experts, intermediate columns per expert, tokens in the chunk, real tokens); a "hyb_" case runs the
+# kernel library's shard-on-I hybrid loop with no static blocks: a hardware loop over the blocks the routing filled
+# (conditions), 256-token blocks, and is checked against the served kernel's output on the same inputs
 CASES = {
+    "hyb_cur2048_1401": (128, 48, 2048, 1401),
+    "hyb_cur512_1": (128, 48, 512, 1),
+    "hyb_ep4tp4_2048_1401": (32, 192, 2048, 1401),
+    "hyb_ep4tp4_512_87": (32, 192, 512, 87),
+    "hyb_ep16_2048_1401": (8, 768, 2048, 1401),
+    "ep4tp4_512_87": (32, 192, 512, 87),
     "cur512_one": (128, 48, 512, 1),
     "cur512_87": (128, 48, 512, 87),
     "cur2048_1401": (128, 48, 2048, 1401),
@@ -48,6 +56,38 @@ def moe(x, gate_up, down, affinities, real):
     return moe_experts_blockwise(x, gate_up=gate_up, down=down, affinities=affinities, top_k=TOP_K, padding_mask=real)
 
 
+HYB_BLOCK = 256
+
+
+def _hybrid_kernel():
+    import nki
+    from nkilib.core.moe.moe_cte.bwmm_shard_on_I import blockwise_mm_baseline_shard_intermediate_hybrid
+    from nkilib.core.moe.moe_cte.moe_cte import ExpertAffinityScaleMode, SkipMode
+
+    @nki.jit(mode="trace")
+    def kernel(conditions, hidden_states, affinities, gate_up, down, token_position_to_id, block_to_expert):
+        return blockwise_mm_baseline_shard_intermediate_hybrid(
+            conditions, hidden_states, affinities, gate_up, down, block_size=HYB_BLOCK,
+            token_position_to_id=token_position_to_id, block_to_expert=block_to_expert, num_static_block=0,
+            skip_dma=SkipMode(skip_token=True, skip_weight=False), is_tensor_update_accumulating=True,
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
+
+    return kernel
+
+
+def moe_hybrid(x, gate_up, down, affinities, real):
+    from sglang_neuron.backend.stack import wrap_nki
+    from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
+
+    tpid, b2e, conditions = build_blockwise_mapping(affinities, num_local_experts=gate_up.shape[0],
+                                                    num_experts_per_token=TOP_K, block_size=HYB_BLOCK, moe_group=None,
+                                                    tp_degree=1, padding_mask=real)
+    # [N + 1]: the loop runs to the count of filled blocks, which the mapping puts first; the last entry is 0
+    conditions = torch.cat([conditions, conditions.new_zeros(1)])
+    return wrap_nki(_hybrid_kernel())[2](conditions, x, affinities.to(x.dtype).reshape(-1, 1), gate_up, down,
+                                         tpid, b2e.reshape(-1, 1))
+
+
 for name in a.cases.split(","):
     local, cols, tokens, n_real = CASES[name]
     g = torch.Generator().manual_seed(0)
@@ -60,7 +100,8 @@ for name in a.cases.split(","):
     real = torch.zeros(tokens, dtype=torch.bool)
     real[:n_real] = True
     args = [t.to(dev) for t in (x, gate_up, down, aff, real)]
-    fn = torch.compile(moe, backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
+    hybrid = name.startswith("hyb_")
+    fn = torch.compile(moe_hybrid if hybrid else moe, backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
                        options=dict(_NO_EAGER_FALLBACK))
     t0 = time.time()
     try:
@@ -70,6 +111,16 @@ for name in a.cases.split(","):
         print(f"MOEBENCH {name}: FAILED {type(err).__name__}: {str(err)[:300]}")
         continue
     built = time.time() - t0
+    check = {}
+    if hybrid:
+        ref = torch.compile(moe, backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
+                            options=dict(_NO_EAGER_FALLBACK))
+        with stack.compile_scope(COMPILER_ARGS):
+            want = ref(*args).float().cpu()[:n_real]
+        got = fn(*args).float().cpu()
+        got = (got[:, 0] if got.dim() == 3 else got)[:n_real]
+        check = dict(max_abs_err=float((got - want).abs().max()), ref_max_abs=float(want.abs().max()),
+                     rel_rms=float((got - want).pow(2).mean().sqrt() / want.pow(2).mean().sqrt().clamp_min(1e-30)))
     times = []
     for _ in range(WINDOWS):
         t = time.perf_counter()
@@ -78,9 +129,9 @@ for name in a.cases.split(","):
         out.cpu()
         times.append((time.perf_counter() - t) / WINDOW * 1e3)
     med = statistics.median(times)
-    blocks = _num_blocks(tokens, TOP_K, local, 128)
+    blocks = _num_blocks(tokens, TOP_K, local, HYB_BLOCK if hybrid else 128)
     print("MOEBENCH " + json.dumps(dict(case=name, local_experts=local, cols=cols, tokens=tokens, real=n_real,
                                         static_blocks=blocks, built_s=round(built, 1), ms=round(med, 3),
                                         us_per_block=round(med * 1e3 / blocks, 2),
                                         x48_layers_ms=round(med * LAYERS, 1),
-                                        spread_ms=round(max(times) - min(times), 3))), flush=True)
+                                        spread_ms=round(max(times) - min(times), 3), **check)), flush=True)
