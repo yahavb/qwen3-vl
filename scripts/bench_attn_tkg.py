@@ -94,7 +94,16 @@ else:
     import nki
     from torch_neuronx.nki_hop import wrap_nki
 
+    import sys
+
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "video"))
+    import attn_hwdge  # noqa: E402  QV_ATTN_HWDGE=1: the weight loads on hardware DMA queues
+
     def _kernel(X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out):
+        with attn_hwdge.maybe():
+            return _kernel_call(X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out)
+
+    def _kernel_call(X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out):
         from nkilib.core.utils.common_types import QuantizationType
         from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
 
@@ -145,7 +154,8 @@ per_us = (time.time() - t0) / args.iters / L * 1e6
 w_bytes = (H * NQKV + QH * D * H) * 2
 kv_bytes = 2 * KH * (POS + 1) * D * 2
 floor_us = (w_bytes + kv_bytes) / (args.hbm_tbs * 1e12) * 1e6
-print(f"BENCH attn_tkg [{args.path}] H={H} qh={QH} kvh={KH} d={D} S={S} pos={POS}: {per_us:.1f} us/layer over {L} "
+tag = args.path + (",QV_ATTN_HWDGE" if os.environ.get("QV_ATTN_HWDGE") == "1" else "")
+print(f"BENCH attn_tkg [{tag}] H={H} qh={QH} kvh={KH} d={D} S={S} pos={POS}: {per_us:.1f} us/layer over {L} "
       f"layers x {args.iters} iters; reads {(w_bytes + kv_bytes) / 1e6:.1f} MB -> "
       f"{(w_bytes + kv_bytes) / per_us / 1e6:.3f} TB/s; floor {floor_us:.1f} us at {args.hbm_tbs} TB/s "
       f"({per_us / floor_us:.1f}x)")

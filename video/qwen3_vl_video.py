@@ -467,6 +467,15 @@ def _attn_tkg(X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids
     from nkilib.core.utils.common_types import QuantizationType
     from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
 
+    import attn_hwdge  # QV_ATTN_HWDGE=1: the weight loads on hardware DMA queues
+
+    with attn_hwdge.maybe():
+        return _attn_tkg_call(attention_block_tkg, QuantizationType, X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache,
+                              V_cache, mask, pos_ids, idx, W_out, eps, scale)
+
+
+def _attn_tkg_call(attention_block_tkg, QuantizationType, X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask,
+                   pos_ids, idx, W_out, eps, scale):
     return attention_block_tkg(
         X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=True, rmsnorm_X_eps=eps, rmsnorm_X_gamma=g_x,
         W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
