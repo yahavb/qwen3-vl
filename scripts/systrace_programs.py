@@ -67,8 +67,11 @@ for f in files:
     for kind in cc_names:
         cc = df[df["name"] == kind]
         rows = []
-        for (nc, pc), exg in ex.groupby(["nc_idx", "pcore_idx"]):
-            ccg = cc[(cc["nc_idx"] == nc) & (cc["pcore_idx"] == pc)].sort_values("start_ts")
+        # the runtime records collectives on pcore 0 and executions on the logical core's physical cores (4, 5 at
+        # LNC2): match by time on one physical core's executions
+        first_pcore = ex["pcore_idx"].min()
+        for (nc, pc), exg in ex[ex["pcore_idx"] == first_pcore].groupby(["nc_idx", "pcore_idx"]):
+            ccg = cc[cc["nc_idx"] == nc].sort_values("start_ts")
             starts, ends, durs = ccg["start_ts"].to_numpy(), ccg["end_ts"].to_numpy(), ccg["duration_ns"].to_numpy()
             csum = np.concatenate([[0], np.cumsum(durs)])
             for _, e in exg.iterrows():
