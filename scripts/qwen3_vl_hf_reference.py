@@ -20,6 +20,7 @@ p.add_argument("--model-dir", required=True)
 p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
 p.add_argument("--max-new-tokens", type=int, default=128)
 p.add_argument("--out", required=True)
+p.add_argument("--score-dump", default="", help="a gate's --dump: teacher-force the server's answer through this model")
 args = p.parse_args()
 
 from PIL import Image  # noqa: E402
@@ -40,10 +41,51 @@ inputs = processor.apply_chat_template(messages, add_generation_prompt=True, tok
 print(f"REFERENCE prompt_tokens={inputs['input_ids'].shape[1]} image_grid_thw={inputs['image_grid_thw'].tolist()}")
 t = time.time()
 with torch.no_grad():
-    out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
-new = out[0, inputs["input_ids"].shape[1]:]
+    gen = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False, output_scores=True,
+                         return_dict_in_generate=True)
+prompt_len = inputs["input_ids"].shape[1]
+new = gen.sequences[0, prompt_len:]
 answer = processor.decode(new, skip_special_tokens=True)
+# top-1 minus top-2 logit of each generated token: how close each greedy choice was
+margins = []
+for scores in gen.scores:
+    top = scores[0].float().topk(2)
+    margins.append(float(top.values[0] - top.values[1]))
 print(f"REFERENCE generated {new.shape[0]} tokens in {time.time() - t:.0f}s")
 print(f"REFERENCE answer: {answer!r}")
-json.dump({"answer": answer, "token_ids": new.tolist(), "prompt_tokens": int(inputs["input_ids"].shape[1]),
-           "dtype": args.dtype, "image_sha256": vision_prompt.image_sha256()}, open(args.out, "w"), indent=1)
+low = sorted(range(len(margins)), key=lambda i: margins[i])[:5]
+print("REFERENCE closest greedy choices (token index, token, margin): " + ", ".join(
+    f"{i} {processor.decode(new[i:i + 1])!r} {margins[i]:.3f}" for i in low))
+result = {"answer": answer, "token_ids": new.tolist(), "margins": margins, "prompt_tokens": int(prompt_len),
+          "dtype": args.dtype, "image_sha256": vision_prompt.image_sha256()}
+
+if args.score_dump and os.path.exists(args.score_dump):
+    # teacher-force the server's answer: at each of its tokens, this model's top-1 and margin there
+    server = json.load(open(args.score_dump))[0]["answer"]
+    ids = processor.tokenizer(server, add_special_tokens=False, return_tensors="pt")["input_ids"]
+    full = {k: v for k, v in inputs.items()}
+    full["input_ids"] = torch.cat([inputs["input_ids"], ids], dim=1)
+    full["attention_mask"] = torch.ones_like(full["input_ids"])
+    if "mm_token_type_ids" in inputs:
+        full["mm_token_type_ids"] = torch.cat([inputs["mm_token_type_ids"], torch.zeros_like(ids)], dim=1)
+    t = time.time()
+    with torch.no_grad():
+        logits = model(**full).logits[0, prompt_len - 1:-1].float()  # predicts each server token
+    logp = torch.log_softmax(logits, -1)
+    target = ids[0]
+    top2 = logits.topk(2, dim=-1)
+    agree = (top2.indices[:, 0] == target)
+    ce = float(-logp.gather(1, target[:, None]).mean())
+    rows = []
+    for i in (~agree).nonzero().flatten().tolist():
+        rows.append({"index": i, "server": processor.decode(target[i:i + 1]),
+                     "model_top1": processor.decode(top2.indices[i, :1]),
+                     "gap_top1_minus_server": float(logits[i, top2.indices[i, 0]] - logits[i, target[i]])})
+    print(f"SCORE server answer through the CPU {args.dtype} model ({time.time() - t:.0f}s): {len(target)} tokens, "
+          f"top-1 agreement {int(agree.sum())}/{len(target)}, cross-entropy {ce:.4f}")
+    for r in rows:
+        print(f"SCORE   token {r['index']}: server {r['server']!r}, CPU top-1 {r['model_top1']!r}, "
+              f"logit gap {r['gap_top1_minus_server']:.3f}")
+    result["score"] = {"server_answer": server, "tokens": len(target), "agree": int(agree.sum()), "ce": ce,
+                       "disagreements": rows}
+json.dump(result, open(args.out, "w"), indent=1)

@@ -3,8 +3,9 @@
 # 832x480 image grid), a prefill that splices the image rows and deepstack features at the image tokens and rotates by
 # SGLang's M-RoPE positions, and a decode that rotates by the M-RoPE-shifted position.
 # Flow: matmul health check -> clone this repo + the plugin branch -> install -> weights (node cache)
-# -> sglang.launch_server (no --language-model-only) -> image gate (greedy, 3 runs) -> bench C=1/6/13 (image) and C=1
-# text-only -> stop the server -> CPU reference (HF transformers eager, bf16) -> gate vs reference.
+# -> sglang.launch_server (no --language-model-only) -> image gate (greedy, 3 runs; answer saved to the node cache)
+# -> bench C=1/6/13 (cold: unique prompt and image per request) and C=1 text-only at the same token count -> stop.
+# The CPU reference and the gate's scoring run in qwen3-vl-30b-a3b-vision-reference-job.yaml (no Neuron devices).
 #
 # Launch:
 #   kubectl delete job qwen3-vl-30b-a3b-sglang-trn3-vision --ignore-not-found
@@ -105,15 +106,23 @@ spec:
               echo "════════ IMAGE GATE ════════"
               python3 scripts/sglang_vision_client.py gate --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
                 --max-tokens "$GATE_TOKENS" --runs 3 --dump /tmp/gate_sglang.json || echo "GATE CLIENT FAILED"
+              # the CPU reference job (qwen3-vl-30b-a3b-vision-reference-job.yaml) scores this answer from the node cache
+              mkdir -p /cache/reference && cp /tmp/gate_sglang.json "/cache/reference/gate_${PLUGIN_SHA}.json" && \
+                cp /tmp/gate_sglang.json /cache/reference/gate_latest.json && echo "GATE dump: /cache/reference/gate_${PLUGIN_SHA}.json"
               grep -E "vision tower: [0-9.]+ ms" /tmp/sglang_server.log | tail -5 || true
               t_mark "bench: image C=$BENCH_C"
               echo "════════ BENCH (image) ════════"
               python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
                 --concurrency $BENCH_C --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" || echo "BENCH FAILED"
-              t_mark "bench: text-only C=1"
+              # the same prompt repeated (prefix-cache hits after the first), as a client re-asking about one image
               python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
-                --concurrency 1 --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" --text-only || echo "BENCH FAILED"
-              grep -E "vision tower: [0-9.]+ ms" /tmp/sglang_server.log | awk '{print $(NF-3)}' | sort -n | \
+                --concurrency 1 --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" --warm || echo "BENCH FAILED"
+              t_mark "bench: text-only C=1"
+              # the same text without the image, padded to the image prompt's token count: the image's own cost
+              python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                --concurrency 1 --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" --text-only --pad-words 390 \
+                || echo "BENCH FAILED"
+              grep -E "TP0\] .*vision tower: [0-9.]+ ms" /tmp/sglang_server.log | awk '{print $(NF-4)}' | sort -n | \
                 awk '{a[NR]=$1} END {if (NR) print "VISION tower calls=" NR " median_ms=" a[int((NR+1)/2)] " min_ms=" a[1] " max_ms=" a[NR]}' || true
               [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
 
@@ -124,7 +133,7 @@ spec:
               if [ "${RUN_REFERENCE:-1}" = "1" ]; then
                 t_mark "CPU reference (HF eager, $REF_DTYPE)"
                 echo "════════ CPU REFERENCE ════════"
-                REF=/cache/reference/vision_${REF_DTYPE}_${GATE_TOKENS}_$(sha256sum media/cat_832x480.png scripts/vision_prompt.py | sha256sum | cut -c1-12).json
+                REF=/cache/reference/vision_${REF_DTYPE}_${GATE_TOKENS}_$( (sha256sum media/cat_832x480.png; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12).json
                 mkdir -p /cache/reference
                 [ -s "$REF" ] && echo "REFERENCE cached: $REF" || \
                   python3 scripts/qwen3_vl_hf_reference.py --model-dir "$MODEL_DIR" --dtype "$REF_DTYPE" \
@@ -197,7 +206,8 @@ spec:
             - {name: BENCH_C, value: "1 6 13"}
             - {name: BENCH_REQUESTS, value: "3"}
             - {name: BENCH_TOKENS, value: "256"}
-            - {name: RUN_REFERENCE, value: "1"}
+            # the CPU reference runs in its own CPU-only job (no Neuron devices held); 1 runs it here after the server
+            - {name: RUN_REFERENCE, value: "0"}
             - {name: REF_DTYPE, value: "bfloat16"}
             - {name: KEEP_ALIVE_S, value: "0"}
             - name: HF_TOKEN

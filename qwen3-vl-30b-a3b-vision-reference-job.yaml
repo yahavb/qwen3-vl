@@ -1,0 +1,67 @@
+# CPU reference for the Qwen3-VL-30B-A3B vision gate: Hugging Face transformers eager on the host, no Neuron devices.
+# For each dtype in REF_DTYPES: greedy answer + per-token margins on the fixed image + prompt (scripts/vision_prompt.py),
+# then the server's gate answer (written to the node cache by the vision job) teacher-forced through the same model:
+# top-1 agreement, cross-entropy, and the logit gap at every token where the server chose another token.
+# Runs on the node that holds the weights (node cache /opt/qwen3-vl-30b-a3b); results cached per prompt + dtype.
+#
+#   kubectl delete job qwen3-vl-30b-a3b-vision-reference --ignore-not-found
+#   kubectl apply -f qwen3-vl-30b-a3b-vision-reference-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-vl-30b-a3b-vision-reference
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: qwen3-vl-30b-a3b-vision-reference
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+      containers:
+        - name: reference
+          image: public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              set -euo pipefail
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $(git rev-parse HEAD) — $(git log -1 --pretty=%s)"
+              MODEL_DIR=$(python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID'))")
+              DUMP=/cache/reference/${GATE_DUMP}
+              [ -s "$DUMP" ] && echo "GATE dump: $DUMP" && python3 -c "import json; print('   server:', repr(json.load(open('$DUMP'))[0]['answer']))" || { echo "no gate dump at $DUMP"; DUMP=""; }
+              KEY=$( (sha256sum media/cat_832x480.png; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12)
+              for DT in $REF_DTYPES; do
+                echo "════════ CPU REFERENCE $DT ════════"
+                OUT=/cache/reference/vision_${DT}_${GATE_TOKENS}_${KEY}_$(basename "${DUMP:-none}" .json).json
+                [ -s "$OUT" ] && echo "REFERENCE cached: $OUT" || \
+                  python3 scripts/qwen3_vl_hf_reference.py --model-dir "$MODEL_DIR" --dtype "$DT" \
+                    --max-new-tokens "$GATE_TOKENS" --out "$OUT" ${DUMP:+--score-dump "$DUMP"} || echo "REFERENCE FAILED"
+                [ -s "$OUT" ] && python3 -c "import json; r=json.load(open('$OUT')); print('REFERENCE answer:', repr(r['answer'])); s=r.get('score'); print('SCORE', s and {k: s[k] for k in ('tokens', 'agree', 'ce', 'disagreements')})"
+                [ -s "$OUT" ] && [ -n "$DUMP" ] && python3 scripts/sglang_vision_client.py compare --dump "$DUMP" --reference "$OUT" || true
+              done
+              echo "════════ REFERENCE DONE ════════"
+          resources:
+            requests: {cpu: 96, memory: 280Gi}
+            limits: {cpu: 160, memory: 400Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache}
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: HF_HOME, value: "/cache/hf"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "vision"}
+            - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
+            - {name: GATE_DUMP, value: "gate_latest.json"}
+            - {name: GATE_TOKENS, value: "128"}
+            - {name: REF_DTYPES, value: "bfloat16 float32"}
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}

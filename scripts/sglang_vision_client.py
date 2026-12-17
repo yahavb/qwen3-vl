@@ -12,6 +12,7 @@
     python scripts/sglang_vision_client.py bench --concurrency 1 6 13 --requests 3 --max-tokens 256
 """
 import argparse
+import itertools
 import json
 import os
 import statistics
@@ -34,20 +35,33 @@ p.add_argument("--dump", default="")
 p.add_argument("--concurrency", type=int, nargs="+", default=[1])
 p.add_argument("--requests", type=int, default=3)
 p.add_argument("--text-only", action="store_true")
+p.add_argument("--warm", action="store_true", help="bench: repeat the same prompt (prefix-cache hits); default cold")
+p.add_argument("--pad-words", type=int, default=0, help="bench --text-only: words added to match an image prompt")
 p.add_argument("--label", default="sglang")
 args = p.parse_args()
 
 
-def messages(with_image=True):
-    content = [{"type": "text", "text": vision_prompt.text()}]
+_NONCE = itertools.count()
+
+
+def messages(with_image=True, cold=False, pad_words=0):
+    """cold: a unique system line first, so the server's prefix cache shares nothing with an earlier request (the
+    template puts the image right after the user turn's start). pad_words: extra text words (a text-only request
+    padded to an image request's token count)."""
+    text = vision_prompt.text() if not pad_words else ("word " * pad_words) + vision_prompt.text()
+    content = [{"type": "text", "text": text}]
     if with_image:
-        content.insert(0, {"type": "image_url", "image_url": {"url": vision_prompt.image_data_url()}})
-    return [{"role": "user", "content": content}]
+        url = vision_prompt.variant_data_url(next(_NONCE)) if cold else vision_prompt.image_data_url()
+        content.insert(0, {"type": "image_url", "image_url": {"url": url}})
+    out = [{"role": "user", "content": content}]
+    if cold:
+        out.insert(0, {"role": "system", "content": f"Request {os.getpid()}-{next(_NONCE)}-{time.time_ns()}."})
+    return out
 
 
-def ask(max_tokens, with_image=True, ignore_eos=False):
+def ask(max_tokens, with_image=True, ignore_eos=False, cold=False, pad_words=0):
     body = {"model": args.model, "temperature": 0.0, "max_tokens": max_tokens, "stream": True,
-            "stream_options": {"include_usage": True}, "messages": messages(with_image)}
+            "stream_options": {"include_usage": True}, "messages": messages(with_image, cold, pad_words)}
     if ignore_eos:
         body["ignore_eos"] = True
     req = urllib.request.Request(f"{args.url}/v1/chat/completions", data=json.dumps(body).encode(),
@@ -114,14 +128,15 @@ def gate():
 def bench():
     max_tokens = args.max_tokens or 256
     with_image = not args.text_only
-    kind = "image" if with_image else "text-only"
-    ask(16, with_image)  # warm the path once
+    cold = not args.warm
+    kind = ("image" if with_image else "text-only") + ("" if cold else " (prefix-cached)")
+    ask(16, with_image, cold=cold, pad_words=args.pad_words)  # warm the path once
     for c in args.concurrency:
         results, lock = [], threading.Lock()
 
         def stream():
             for _ in range(args.requests):
-                r = ask(max_tokens, with_image, ignore_eos=True)
+                r = ask(max_tokens, with_image, ignore_eos=True, cold=cold, pad_words=args.pad_words)
                 with lock:
                     results.append(r)
 

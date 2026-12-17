@@ -30,5 +30,19 @@ def image_data_url() -> str:
     return "data:image/png;base64," + base64.b64encode(image_bytes()).decode()
 
 
+def variant_data_url(k: int) -> str:
+    """The image with pixel (0, 0) set from ``k``: another content hash, so no server cache (SGLang's preprocessed
+    image cache, the plugin's vision rows) holds it; the picture is the same to the eye."""
+    import io
+
+    from PIL import Image
+
+    img = Image.open(IMAGE).convert("RGB")
+    img.putpixel((0, 0), (k % 256, (k // 256) % 256, (k // 65536) % 256))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
 def text() -> str:
     return CONTEXT + "\n\n" + QUESTION
