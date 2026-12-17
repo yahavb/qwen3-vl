@@ -189,8 +189,9 @@ def make_static_cache(text_config, max_cache_len, dtype, device, tp_size=1):
 
 
 def _logits(model, hidden):
-    """The greedy next token [1, 1] (argmax inside the graph: no separate argmax graph per step)."""
-    return model.lm_head(hidden[:, -1:])[:, -1].argmax(-1, keepdim=True)
+    """(greedy next token [1, 1], top-1 minus top-2 logit [1, 1] fp32), both inside the graph."""
+    top = model.lm_head(hidden[:, -1:])[:, -1].float().topk(2, dim=-1)
+    return top.indices[:, :1], top.values[:, :1] - top.values[:, 1:]
 
 
 def make_step(model, compile=False):
@@ -226,22 +227,24 @@ def split_video_tokens(input_ids, video_token_id):
 def greedy_generate(step, prefill, prompt_len, rope_delta, cache, max_new_tokens, device, sync=lambda: None):
     """Greedy over two graphs: prefill (returns the first token, timing its vision part) and a 1-token decode.
     Reuse the same cache across calls (reset here): a new cache object would fail dynamo's guards.
-    Returns (new_tokens [1, n], ttft_s, decode_s)."""
+    Returns (new_tokens [1, n], ttft_s, decode_s, margins [n] top-1 minus top-2 logit per token)."""
     cache.reset()
     # every decode position on the device up front: no host-to-device copy per step
     positions = [decode_positions(prompt_len + i, rope_delta, device) for i in range(max_new_tokens - 1)]
     sync()
     t0 = time.time()
-    nxt = prefill(cache)
+    nxt, m = prefill(cache)
     sync()
     ttft = time.time() - t0
-    tokens = [nxt]
+    tokens, margins = [nxt], [m]
     t1 = time.time()
     for pos in positions:
-        nxt = step(nxt, cache, pos)
+        nxt, m = step(nxt, cache, pos)
         tokens.append(nxt)
+        margins.append(m)
     sync()
-    return torch.cat(tokens, dim=-1), ttft, time.time() - t1
+    dt = time.time() - t1
+    return torch.cat(tokens, dim=-1), ttft, dt, torch.cat(margins, dim=-1)[0].cpu().tolist()
 
 
 def feature_diff(ref, out):

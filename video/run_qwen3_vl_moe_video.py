@@ -107,12 +107,12 @@ with torch.inference_mode():
         ref = qv.make_vision(model, pv, grid.to(dev))()[0].cpu()
         vision = qv.make_vision(model, pv, grid.to(dev), compile=True)
     t0 = time.time()
-    warm, _, _ = qv.greedy_generate(step, prefill, prompt_len, rope_delta, cache, args.max_new_tokens, dev,
+    warm, _, _, _ = qv.greedy_generate(step, prefill, prompt_len, rope_delta, cache, args.max_new_tokens, dev,
                                     sync=torch.neuron.synchronize)
     warm = warm[0].cpu().tolist()
     if rank0:
         print(f"warmup (compile) took {time.time() - t0:.1f}s")
-    out, ttft, decode_s = qv.greedy_generate(step, prefill, prompt_len, rope_delta, cache, args.max_new_tokens, dev,
+    out, ttft, decode_s, margins = qv.greedy_generate(step, prefill, prompt_len, rope_delta, cache, args.max_new_tokens, dev,
                                              sync=torch.neuron.synchronize)
     new = out[0].cpu().tolist()
     if ref is not None:
@@ -132,4 +132,13 @@ if rank0:
     print(f"SUMMARY rung compile={args.compile} vision={args.vision} experts={args.experts}: vision_s={vision_times[-1]:.3f} "
           f"ttft_s={ttft:.3f} decode_tok_s={(n - 1) / decode_s:.2f} eos_at={cut}")
     print(f"MAIN_TOKENS: {new}")
+    print(f"MARGINS: {[round(m, 3) for m in margins]}")
+    ref_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", "video_v3_eager_tokens.txt")
+    if os.path.exists(ref_file):
+        ref_toks = [int(x) for x in open(ref_file).read().split("[", 1)[1].split("]", 1)[0].split(",")]
+        d = qv.matching_prefix(ref_toks, new)
+        if d < n:
+            print(f"DIVERGENCE vs eager at token {d}: ours {new[d]} ({processor.decode([new[d]])!r}) vs eager "
+                  f"{ref_toks[d]} ({processor.decode([ref_toks[d]])!r}); our top-1 minus top-2 logit there = {margins[d]:.3f}; "
+                  f"median margin {sorted(margins[:cut])[len(margins[:cut]) // 2]:.3f}")
 torch.distributed.destroy_process_group()
