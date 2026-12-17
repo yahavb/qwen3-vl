@@ -54,6 +54,8 @@ def install() -> None:
 
 # QWEN3_VL_MOE_EAGER_AFFINITIES=1 (with the batched experts): the router hands the experts kernel its top-k values
 EAGER_ENV = "QWEN3_VL_MOE_EAGER_AFFINITIES"
+# set only while the experts call that received the router's top-k values is traced
+EAGER_LIVE_ENV = "_QWEN3_VL_MOE_EAGER_LIVE"
 
 
 def _install_eager() -> None:
@@ -74,10 +76,18 @@ def _install_eager() -> None:
         return real_router(*a, **kw)
 
     def experts(*a, **kw):
+        # moe_block_tkg always passes an expert_affinities_eager buffer in selective mode, filled only for MX
+        # weights: replace it with the router's top-k values, and tell the expert loop (selective_expert_fused.py,
+        # trace time) that they are live
         e = held.pop("eager", None)
-        if e is not None and kw.get("expert_affinities_eager") is None:
-            kw["expert_affinities_eager"] = e
-        return real_experts(*a, **kw)
+        if e is None:
+            return real_experts(*a, **kw)
+        kw["expert_affinities_eager"] = e
+        os.environ[EAGER_LIVE_ENV] = "1"
+        try:
+            return real_experts(*a, **kw)
+        finally:
+            os.environ.pop(EAGER_LIVE_ENV, None)
 
     block_mod._router_topk, block_mod._moe_tkg = router, experts
     print("KMM eager affinities installed", file=sys.stderr, flush=True)
