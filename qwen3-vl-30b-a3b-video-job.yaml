@@ -81,6 +81,8 @@ spec:
                   # P4 / P5: V4 / V5 under the runtime inspector's system profile (per-NEFF device time, host gaps)
                   V5N) FLAGS="--compile --vision compile --experts tp_nki" ;;
                   P5N) FLAGS="--compile --vision compile --experts tp_nki" ;;
+                  # D5N: P5N with the device profile (what runs inside each graph), 4 new tokens to keep the trace small
+                  D5N) FLAGS="--compile --vision compile --experts tp_nki" ;;
                   P4) FLAGS="--compile --vision eager" ;;
                   P5) FLAGS="--compile --vision compile" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
@@ -88,16 +90,40 @@ spec:
                 t_mark "rung $RUNG (load + compile + warmup + timed)"
                 echo "████ RUNG $RUNG  flags: $FLAGS ████"
                 PROF_ENV=""
+                RUNG_TOKENS="$MAX_NEW_TOKENS"
+                if [ "${RUNG:0:1}" = "D" ]; then
+                  SYSTRACE=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$SYSTRACE"; echo "PROFILE dir $SYSTRACE"
+                  PROF_ENV="NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=0 NEURON_RT_INSPECT_DEVICE_PROFILE=1 NEURON_RT_INSPECT_OUTPUT_DIR=$SYSTRACE"
+                  RUNG_TOKENS=4
+                fi
                 if [ "${RUNG:0:1}" = "P" ]; then
                   SYSTRACE=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$SYSTRACE"; echo "PROFILE dir $SYSTRACE"
                   PROF_ENV="NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=1 NEURON_RT_INSPECT_DEVICE_PROFILE=0 NEURON_RT_INSPECT_OUTPUT_DIR=$SYSTRACE"
                 fi
                 env $PROF_ENV torchrun --nproc_per_node="$TP_DEGREE" --master_port=29500 \
                   video/run_qwen3_vl_moe_video.py $FLAGS --video "$VIDEO" --video-frames "$VIDEO_FRAMES" \
-                  --max-new-tokens "$MAX_NEW_TOKENS" 2>&1 | tee "/tmp/results/rung_$RUNG.txt" \
+                  --max-new-tokens "$RUNG_TOKENS" 2>&1 | tee "/tmp/results/rung_$RUNG.txt" \
                   || echo "████ RUNG $RUNG FAILED ████"
                 grep -E "^(Traceback|[A-Za-z]+Error)" "/tmp/results/rung_$RUNG.txt" | head -5 || true
-                if [ -n "$PROF_ENV" ]; then
+                if [ "${RUNG:0:1}" = "D" ]; then
+                  # one .neff + .ntff pair per graph named in DEVICE_NEFFS: summary-json + summary-text next to it
+                  echo "DEVICE PROFILE files: $(find "$SYSTRACE" -name '*.ntff' | wc -l) ntff, $(find "$SYSTRACE" -name '*.neff' | wc -l) neff"
+                  for H in $DEVICE_NEFFS; do
+                    NTFF=$(find "$SYSTRACE" -name "*$H*.ntff" | head -1); NEFF=$(find "$SYSTRACE" -name "*$H*.neff" | head -1)
+                    [ -z "$NTFF" ] && NTFF=$(find "$SYSTRACE" -path "*$H*" -name '*.ntff' | head -1)
+                    [ -z "$NEFF" ] && NEFF=$(find "$SYSTRACE" -path "*$H*" -name '*.neff' | head -1)
+                    echo "DEVICE PAIR $H: neff=$NEFF ntff=$NTFF"
+                    [ -n "$NTFF" ] && [ -n "$NEFF" ] || continue
+                    OUT="$SYSTRACE/pair_$H"; mkdir -p "$OUT"; cp "$NEFF" "$NTFF" "$OUT/"
+                    timeout 1800 neuron-explorer view -n "$NEFF" -s "$NTFF" --output-format summary-json \
+                      --output-file "$OUT/summary.json" > "$OUT/view.log" 2>&1 || tail -3 "$OUT/view.log"
+                    timeout 1800 neuron-explorer view -n "$NEFF" -s "$NTFF" --output-format summary-text \
+                      --output-file "$OUT/summary.txt" > "$OUT/view_text.log" 2>&1 || tail -3 "$OUT/view_text.log"
+                    echo "DEVICE SUMMARY $H: $(ls -la "$OUT" | wc -l) files, summary.json $(stat -c %s "$OUT/summary.json" 2>/dev/null) bytes"
+                  done
+                  find "$SYSTRACE" -maxdepth 3 | head -30
+                fi
+                if [ "${RUNG:0:1}" = "P" ]; then
                   timeout 1800 neuron-explorer view -d "$SYSTRACE" --ignore-device-profile --output-format json \
                     --output-file "$SYSTRACE/system.json" > "$SYSTRACE/view.log" 2>&1 || tail -3 "$SYSTRACE/view.log"
                   python3 scripts/system_trace.py "$SYSTRACE/system.json" || true
@@ -138,6 +164,8 @@ spec:
             - {name: VIDEO_FRAMES, value: "8"}
             - {name: MAX_NEW_TOKENS, value: "256"}
             - {name: KEEP_ALIVE_S, value: "0"}
+            # D rungs: the graphs (module.neff_<hash>) to pair and summarize; the decode graph of the tp_nki rung
+            - {name: DEVICE_NEFFS, value: "a847fe109e7515114d838bb68cb6be89"}
             - name: HF_TOKEN
               valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
       volumes:
