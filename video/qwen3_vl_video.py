@@ -194,8 +194,16 @@ def _logits(model, hidden):
     if hidden.shape[1] == 1 and _os.environ.get("QV_ABLATE", "") == "no_logits":  # timing: lm_head + top-2 skipped
         v = hidden[:, -1, :1].float()
         return (v * 0).long(), v
-    if getattr(model, "qv_lm_wt", None) is not None:  # QV_LOGITS_NKI: prefill too (the stock weight is freed)
-        return _logits_local(model, hidden)
+    if getattr(model, "qv_lm_diag", False) and hidden.shape[1] == 1:
+        # QV_LOGITS_DIAG (24 layers: room for both weights): follow the stock pick; flag the steps where the kernel
+        # path differs: +1000 a different id, +100 a margin off by > 0.01
+        k_id, k_m = _logits_local(model, hidden)
+        top = model.lm_head(hidden[:, -1:])[:, -1].float().topk(2, dim=-1)
+        s_id, s_m = top.indices[:, :1], top.values[:, :1] - top.values[:, 1:]
+        flag = 1000.0 * (k_id != s_id).float() + 100.0 * ((k_m - s_m).abs() > 0.01).float()
+        return s_id, s_m + flag
+    if getattr(model, "qv_lm_wt", None) is not None and not getattr(model, "qv_lm_diag", False):
+        return _logits_local(model, hidden)  # QV_LOGITS_NKI: prefill too (the stock weight is freed)
     if hidden.shape[1] == 1 and getattr(model, "qv_lm_w", None) is not None:
         return _logits_local(model, hidden)
     top = model.lm_head(hidden[:, -1:])[:, -1].float().topk(2, dim=-1)
@@ -219,6 +227,9 @@ def setup_local_logits(model):
     if _os.environ.get("QV_LOGITS_NKI", "0") == "1":
         # [H, V / world] for the kernel's weight streams; the stock [V / world, H] copy is freed (no HBM to spare)
         model.qv_lm_wt = w.t().contiguous()
+        if _os.environ.get("QV_LOGITS_DIAG", "0") == "1":
+            model.qv_lm_diag = True
+            return True
         model.qv_lm_w = None
         del w
         model.lm_head.weight = None
