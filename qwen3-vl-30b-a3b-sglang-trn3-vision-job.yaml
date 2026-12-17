@@ -1,0 +1,205 @@
+# Qwen3-VL-30B-A3B-Instruct on SGLang (sglang-neuron plugin) WITH IMAGE INPUT, trn3, 16 cores (TP16, LNC2).
+# Plugin branch `vision` (yahavb/sglang-neuron): the text graphs of qwen3-vl-moe-text, plus a vision-tower graph (one
+# 832x480 image grid), a prefill that splices the image rows and deepstack features at the image tokens and rotates by
+# SGLang's M-RoPE positions, and a decode that rotates by the M-RoPE-shifted position.
+# Flow: matmul health check -> clone this repo + the plugin branch -> install -> weights (node cache)
+# -> sglang.launch_server (no --language-model-only) -> image gate (greedy, 3 runs) -> bench C=1/6/13 (image) and C=1
+# text-only -> stop the server -> CPU reference (HF transformers eager, bf16) -> gate vs reference.
+#
+# Launch:
+#   kubectl delete job qwen3-vl-30b-a3b-sglang-trn3-vision --ignore-not-found
+#   kubectl apply -f qwen3-vl-30b-a3b-sglang-trn3-vision-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-vl-30b-a3b-sglang-trn3-vision
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: qwen3-vl-30b-a3b-sglang-trn3-vision
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+      resourceClaims:
+        - name: neuron
+          resourceClaimTemplateName: l-lnc2
+      initContainers:
+        - name: neuron-healthcheck
+          image: public.ecr.aws/neuron/neuron-observer:0.2.0
+          command: ["sh", "-c"]
+          args:
+            - |
+              ls /dev/neuron*
+              neuron-observer health-check --test matmul
+          env:
+            - name: NEURON_RT_ALLOW_LEGACY_NEFF
+              value: "1"
+          resources:
+            claims:
+              - name: neuron
+      containers:
+        - name: sglang
+          image: public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              set -euo pipefail
+              JOB_T0=$(date +%s); export STEP_TIMES=/tmp/step_times.tsv; : > "$STEP_TIMES"
+              t_mark() {
+                local now; now=$(date +%s)
+                [ -n "${T_NAME:-}" ] && printf '%s\t%s\n' "$((now - T_START))" "$T_NAME" >> "$STEP_TIMES"
+                T_NAME="$1"; T_START=$now
+              }
+              t_mark "git clone"
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              GIT_SHA=$(git rev-parse HEAD)
+              echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $GIT_SHA — $(git log -1 --pretty=%s)"
+
+              t_mark "clone + install sglang-neuron branch"
+              git clone -q -b "$PLUGIN_BRANCH" "$PLUGIN_REPO" /tmp/sglang-neuron
+              [ -n "${PLUGIN_REF:-}" ] && git -C /tmp/sglang-neuron checkout -q "$PLUGIN_REF"
+              echo "PROVENANCE sglang-neuron: $PLUGIN_REPO branch $PLUGIN_BRANCH commit $(git -C /tmp/sglang-neuron rev-parse HEAD) — $(git -C /tmp/sglang-neuron log -1 --pretty=%s)"
+              python3 -c 'import importlib.metadata as m; print("PROVENANCE before:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "neuronx-cc", "transformers")})' || true
+              # the plugin's code only: the image's SGLang, torch and Neuron SDK stay as shipped
+              # one compile cache per plugin commit: the plugin refuses a cache built from other NKI kernel sources
+              PLUGIN_SHA=$(git -C /tmp/sglang-neuron rev-parse --short HEAD)
+              export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/sglang/$PLUGIN_SHA/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/sglang/$PLUGIN_SHA/hlo \
+                NKI_COMPILE_CACHE_URL=/cache/sglang/$PLUGIN_SHA/nki
+              echo "PROVENANCE compile cache: /cache/sglang/$PLUGIN_SHA"
+              python3 -m pip uninstall -y -q sglang-neuron 2>&1 | tail -2 || true
+              python3 -m pip install -q --no-deps --no-build-isolation -e /tmp/sglang-neuron 2>&1 | tail -3
+              python3 -c 'import importlib.metadata as m, sglang_neuron; print("PROVENANCE after:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "transformers")}, "| sglang_neuron at", sglang_neuron.__path__[0])'
+              python3 -c 'from sglang_neuron.models.catalog import MODELS; print("PROVENANCE catalog:", MODELS["Qwen3VLMoeForConditionalGeneration"].package)'
+
+              t_mark "model download"
+              MODEL_DIR=$(python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID'))")
+              echo "MODEL_DIR=$MODEL_DIR"
+
+              t_mark "sglang serve: load + compile + warmup"
+              echo "════════ SGLANG SERVE (TP=$TP_DEGREE EP=$EP_DEGREE, image input) ════════"
+              python3 -m sglang.launch_server --model-path "$MODEL_DIR" --served-model-name "$SERVED_NAME" \
+                --host 127.0.0.1 --port 30000 \
+                --tp-size "$TP_DEGREE" --ep-size "$EP_DEGREE" --context-length "$CONTEXT_LENGTH" \
+                --chunked-prefill-size "$CHUNK" --max-running-requests "$MAX_RUNNING" \
+                --max-total-tokens "$MAX_TOTAL_TOKENS" --mem-fraction-static "$MEM_FRACTION" \
+                ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/sglang_server.log) 2>&1 &
+              SERVER=$!
+              for _ in $(seq 1 720); do  # up to 2h for compile
+                curl -sf http://127.0.0.1:30000/health >/dev/null 2>&1 && break
+                kill -0 "$SERVER" 2>/dev/null || { sleep 5; echo "SERVER EXITED — first traceback / errors / tail:"; grep -n -m1 -A60 "Traceback" /tmp/sglang_server.log || true; grep -nE "ERROR|Error|refus" /tmp/sglang_server.log | head -40 || true; tail -40 /tmp/sglang_server.log; exit 1; }
+                sleep 10
+              done
+              curl -sf http://127.0.0.1:30000/health >/dev/null || { echo "SERVER NOT READY"; grep -nE "ERROR|Error" /tmp/sglang_server.log | head -60; exit 1; }
+              echo "server ready"
+
+              t_mark "client: image gate (greedy repeat)"
+              echo "════════ IMAGE GATE ════════"
+              python3 scripts/sglang_vision_client.py gate --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                --max-tokens "$GATE_TOKENS" --runs 3 --dump /tmp/gate_sglang.json || echo "GATE CLIENT FAILED"
+              grep -E "vision tower: [0-9.]+ ms" /tmp/sglang_server.log | tail -5 || true
+              t_mark "bench: image C=$BENCH_C"
+              echo "════════ BENCH (image) ════════"
+              python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                --concurrency $BENCH_C --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" || echo "BENCH FAILED"
+              t_mark "bench: text-only C=1"
+              python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                --concurrency 1 --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" --text-only || echo "BENCH FAILED"
+              grep -E "vision tower: [0-9.]+ ms" /tmp/sglang_server.log | awk '{print $(NF-3)}' | sort -n | \
+                awk '{a[NR]=$1} END {if (NR) print "VISION tower calls=" NR " median_ms=" a[int((NR+1)/2)] " min_ms=" a[1] " max_ms=" a[NR]}' || true
+              [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
+
+              kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true
+              echo "════════ SERVER LOG (errors / tail) ════════"
+              grep -iE "error|traceback|exception" /tmp/sglang_server.log | head -20 || true
+              tail -20 /tmp/sglang_server.log
+              if [ "${RUN_REFERENCE:-1}" = "1" ]; then
+                t_mark "CPU reference (HF eager, $REF_DTYPE)"
+                echo "════════ CPU REFERENCE ════════"
+                REF=/cache/reference/vision_${REF_DTYPE}_${GATE_TOKENS}_$(sha256sum media/cat_832x480.png scripts/vision_prompt.py | sha256sum | cut -c1-12).json
+                mkdir -p /cache/reference
+                [ -s "$REF" ] && echo "REFERENCE cached: $REF" || \
+                  python3 scripts/qwen3_vl_hf_reference.py --model-dir "$MODEL_DIR" --dtype "$REF_DTYPE" \
+                    --max-new-tokens "$GATE_TOKENS" --out "$REF" || echo "REFERENCE FAILED"
+                [ -s "$REF" ] && python3 scripts/sglang_vision_client.py compare --dump /tmp/gate_sglang.json --reference "$REF" || true
+              fi
+              t_mark ""
+              echo "════════ E2E TIMING ════════"
+              python3 scripts/print_step_times.py "$STEP_TIMES" "$(( $(date +%s) - JOB_T0 ))"
+              echo "════════ RUN DONE ($GIT_SHA) ════════"
+          securityContext:
+            capabilities:
+              add: ["SYS_NICE"]
+          resources:
+            claims:
+              - name: neuron
+            requests: {cpu: 22, memory: 200Gi, ephemeral-storage: 40Gi}
+            limits: {cpu: 44, memory: 300Gi, ephemeral-storage: 80Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache}
+            - {name: dshm, mountPath: /dev/shm}
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: SGLANG_PLATFORM, value: "neuron"}
+            - {name: NEURON_SKIP_EFA_AFFINITY, value: "1"}
+            - {name: NEURON_LOGICAL_NC_CONFIG, value: "2"}
+            # weights and compile caches on the node's disk: a rerun on the same node skips download and compile
+            - {name: HF_HOME, value: "/cache/hf"}
+            - {name: TORCH_NEURONX_NEFF_CACHE_DIR, value: "/cache/sglang/neff"}
+            - {name: TORCH_NEURONX_HLO_CACHE_DIR, value: "/cache/sglang/hlo"}
+            - {name: NKI_COMPILE_CACHE_URL, value: "/cache/sglang/nki"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "vision"}
+            - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
+            - {name: PLUGIN_BRANCH, value: "vision"}
+            - {name: PLUGIN_REF, value: ""}
+            - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
+            - {name: SERVED_NAME, value: "Qwen3-VL-30B-A3B"}
+            - {name: TP_DEGREE, value: "16"}
+            - {name: EP_DEGREE, value: "1"}
+            - {name: CONTEXT_LENGTH, value: "4096"}
+            - {name: CHUNK, value: "2048"}
+            # up to 13 streams (the target); each holds ~1.2k prompt + 256 output tokens
+            - {name: MAX_RUNNING, value: "13"}
+            - {name: MAX_TOTAL_TOKENS, value: "32768"}
+            - {name: MEM_FRACTION, value: "0.8"}
+            - {name: EXTRA_SERVER_ARGS, value: ""}
+            # decode experts in moe_tkg selective mode: each token reads its 8 experts, not all 128 (needs EP 1).
+            # trn2 TP4: 22.09 -> 83.44 tok/s, TTFT 0.176 -> 0.121 s, GSM8K-100 0.98
+            - {name: QWEN3_VL_MOE_SELECTIVE_DECODE, value: "1"}
+            # the decode's post-attention norm + router + routed experts in one moe_block_tkg call per layer
+            # trn2 TP4: 83.44 -> 110.89 tok/s, GSM8K-100 0.97
+            - {name: QWEN3_VL_MOE_FUSED_DECODE, value: "1"}
+            - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
+            - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
+            - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
+            - {name: QWEN3_VL_MOE_DOWN_LOAD_SCALAR, value: "1"}
+            - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
+            - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
+            - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
+            - {name: QWEN3_VL_MOE_ATTN_QKV_ICOL, value: "1"}
+            # the fused attention and MoE input norms load x with one strided DMA, not PE transposes (225.30 tok/s)
+            - {name: QWEN3_VL_MOE_NORM_DMA_LOAD, value: "1"}
+            # every third expert's weight loads on GpSimd (software DGE), a third issue queue (227.68 tok/s)
+            - {name: QWEN3_VL_MOE_LOAD_SPREAD, value: "1"}
+            # log each vision tower call's time (one device sync before the prefill)
+            - {name: QWEN3_VL_VISION_TIMING, value: "1"}
+            - {name: GATE_TOKENS, value: "128"}
+            - {name: BENCH_C, value: "1 6 13"}
+            - {name: BENCH_REQUESTS, value: "3"}
+            - {name: BENCH_TOKENS, value: "256"}
+            - {name: RUN_REFERENCE, value: "1"}
+            - {name: REF_DTYPE, value: "bfloat16"}
+            - {name: KEEP_ALIVE_S, value: "0"}
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
