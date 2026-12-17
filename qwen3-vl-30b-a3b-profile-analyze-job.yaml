@@ -1,0 +1,40 @@
+# Analyze a device profile the vision job saved to the node cache (/cache/profile/<tar>), with no Neuron device:
+# copy the one tar to local disk, extract, and print each program's summary (scripts/profile_programs.sh).
+#   PROFILE_TAR=<name> in env; kubectl apply -f qwen3-vl-30b-a3b-profile-analyze-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-vl-30b-a3b-profile-analyze
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+      containers:
+        - name: analyze
+          image: public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              echo "PROVENANCE repo: commit $(git rev-parse HEAD)"
+              mkdir -p /tmp/prof && cp "/cache/profile/$PROFILE_TAR" /tmp/p.tar && tar -xf /tmp/p.tar -C /tmp/prof
+              bash scripts/profile_programs.sh /tmp/prof
+              echo "════════ ANALYZE DONE ════════"
+          resources:
+            requests: {cpu: 16, memory: 64Gi}
+            limits: {cpu: 32, memory: 128Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache, readOnly: true}
+          env:
+            - {name: TORCH_DEVICE_BACKEND_AUTOLOAD, value: "0"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "vision"}
+            - {name: PROFILE_TAR, value: ""}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: Directory}
