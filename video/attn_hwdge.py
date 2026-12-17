@@ -95,7 +95,11 @@ def qkv_i_column_tiling():
 
 
 def maybe():
+    import qkv_isplit  # QV_ATTN_QKV_ISPLIT=1: the QKV work split across the 2 cores by column
+
     stack = contextlib.ExitStack()
+    if qkv_isplit.enabled():
+        stack.enter_context(qkv_isplit.qkv_i_split())
     if icol_enabled():
         stack.enter_context(qkv_i_column_tiling())
     if enabled():
