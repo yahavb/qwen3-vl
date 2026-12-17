@@ -47,7 +47,7 @@ spec:
                 mkdir -p "$TORCH_NEURONX_NEFF_CACHE_DIR" "$TORCH_NEURONX_HLO_CACHE_DIR" "$NKI_COMPILE_CACHE_URL" "$NEURON_COMPILE_CACHE_URL"
                 echo "════════ VARIANT $NAME env: ${KENV:-stock} ════════"
                 T0=$(date +%s)
-                env $KENV python3 bench/bench_moe_text.py $BENCH_ARGS 2>&1 | tee "/tmp/bench_$NAME.txt" | grep -E "^BENCH|Error|NCC_|assert" \
+                env $KENV python3 bench/${BENCH_SCRIPT:-bench_moe_text.py} $BENCH_ARGS 2>&1 | tee "/tmp/bench_$NAME.txt" | grep -E "^BENCH|^CHECK|^KMM|Error|NCC_|assert" \
                   || echo "████ VARIANT $NAME FAILED ████"
                 grep -E "^KMM" "/tmp/bench_$NAME.txt" | sort | uniq -c || true
                 if [ "${NAME: -1}" = "P" ]; then
@@ -87,7 +87,8 @@ spec:
             - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
             - {name: BRANCH, value: "exp-gateup-bench"}
             - {name: BENCH_ARGS, value: "--layers 48 --iters 50 --inter 48"}
-            - {name: VARIANTS, value: "batchP=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP,QWEN3_VL_MOE_BATCHED_EXPERTS pre=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP,QWEN3_VL_MOE_PREFETCH_EXPERTS"}
+            - {name: VARIANTS, value: "dense=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP,QWEN3_VL_MOE_BATCHED_EXPERTS eager=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP,QWEN3_VL_MOE_BATCHED_EXPERTS,QWEN3_VL_MOE_EAGER_AFFINITIES"}
+            - {name: BENCH_SCRIPT, value: "check_moe_block.py"}
             - {name: KEEP_ALIVE_S, value: "1800"}
       volumes:
         - name: node-cache
