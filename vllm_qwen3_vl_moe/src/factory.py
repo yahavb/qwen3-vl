@@ -168,6 +168,8 @@ class Qwen3VLMoeForConditionalGeneration(_Qwen3MoeFactory):
             if per_rank * tp_size != real:
                 text.moe_intermediate_size = per_rank * tp_size
                 text.real_moe_intermediate_size = real
+            # the opt-in decode kernels (kmm.py) compute only the real per-rank columns of the padded experts
+            os.environ["QWEN3_VL_MOE_KMM_REAL_I"] = str(real // tp_size)
         from qwen3_moe_neuron.config import Qwen3MoeConfig
 
         config = Qwen3MoeConfig.from_configs(text, neuron_config)

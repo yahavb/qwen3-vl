@@ -8,6 +8,8 @@ I:2I up). Gate and up then sit on different partitions; a PE transpose to [T, 2I
 dim, the two LNC shards exchange one [T, 2I] partial sum, silu(gate) * up runs on [T, I], and a second transpose
 writes [I, T] where the unchanged swap-mode down projection reads it."""
 
+import os
+
 import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.moe.moe_tkg.mlp_tkg_constants import MLPTKGConstants
@@ -16,11 +18,17 @@ from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
 
 
+def real_I(dims) -> int:
+    """The per-rank expert intermediate without vLLM's zero padding (factory.py pads it to a multiple of 128 and sets
+    QWEN3_VL_MOE_KMM_REAL_I): the padded columns of gate, up and down are zero, so they are skipped."""
+    return min(int(os.environ.get("QWEN3_VL_MOE_KMM_REAL_I", dims.I)), dims.I)
+
+
 def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=None):
     """hidden [H0, T, H1_shard] (pre-sharded); output [I0, nI, T]; gate_up_w [H, 2, I] in HBM for one expert.
     affinity: optional [>=I, 1] SBUF view of this expert's routing weight, multiplied into the output (fp32, before the
     cast) so the down projection can sum experts in PSUM."""
-    H0, T, I, H1s = dims.H0, dims.T, dims.I, dims.H1_shard
+    H0, T, I, H1s = dims.H0, dims.T, real_I(dims), dims.H1_shard
     kernel_assert(2 * I <= dims._pmax, f"fused gate/up needs 2I <= {dims._pmax}, got I = {I}")
     kernel_assert(T == 1, "fused gate/up is written for T = 1")
     kernel_assert(not params.skip_gate_proj, "fused gate/up needs a gate projection")
@@ -32,8 +40,10 @@ def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=No
 
     # One weight load: this shard's H rows of [H, 2, I] → SBUF [H0, H1_shard, 2, I] (h = h0 * H1_shard + h1).
     h_offset = dims.H1_offset * H0
-    w_view = gate_up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard).reshape_dim(
-        dim=0, shape=(H0, H1s)
+    w_view = (
+        gate_up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard)
+        .reshape_dim(dim=0, shape=(H0, H1s))
+        .slice(dim=3, start=0, end=I)
     )
     w_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_w.dtype, name="fgu_w", buffer=nl.sbuf)
     nisa.dma_copy(dst=w_sb, src=w_view, dge_mode=nisa.dge_mode.hwdge)
@@ -87,6 +97,9 @@ def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=No
     # [T, I] → [I, T] into the layout the swap-mode down projection reads.
     tp2 = psum((I, T), 2, "fgu_tp2")
     nisa.nc_transpose(dst=tp2, data=up_v)
+    if I < dims.I:
+        # padded rows stay zero for a down projection that reads all dims.I rows
+        nisa.memset(output, 0.0)
     out_v = output.slice(dim=0, start=0, end=I).select(dim=1, index=0)
     if affinity is None:
         nisa.tensor_copy(dst=out_v, src=tp2)
@@ -123,7 +136,11 @@ def noswap_down_accumulate(act, down_w, acc, dims, sbm):
     Hs, n = dims.H_per_shard, dims._psum_fmax
     off = dims.H1_offset * dims.H0
     w_sb = sbm.alloc_stack((I, Hs), dtype=down_w.dtype, name="fdn_w", buffer=nl.sbuf)
-    nisa.dma_copy(dst=w_sb, src=down_w.slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
+    nisa.dma_copy(
+        dst=w_sb,
+        src=down_w.slice(dim=0, start=0, end=I).slice(dim=1, start=off, end=off + Hs),
+        dge_mode=nisa.dge_mode.hwdge,
+    )
     for c in range(len(acc)):
         size = min(n, Hs - c * n)
         nisa.nc_matmul(acc[c][0:1, 0:size], act, w_sb.slice(dim=1, start=c * n, end=c * n + size))

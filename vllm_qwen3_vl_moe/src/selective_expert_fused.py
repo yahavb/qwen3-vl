@@ -47,6 +47,7 @@ from nkilib.core.moe.moe_tkg.projection_utils import input_norm_load, transpose_
 import os
 
 from qwen3_vl_moe_text_neuron.fused_gate_up import (
+    real_I,
     down_psum_banks,
     fused_gate_up_swap,
     noswap_down_accumulate,
@@ -375,19 +376,19 @@ def _selective_expert_moe_tkg(
                 )
                 if noswap_down:
                     # the swap path writes silu(gate) * up as bf16: apply this expert's routing weight in place
-                    act_v = gate_up_output.slice(dim=0, start=0, end=dims.I).select(dim=1, index=0).slice(
+                    act_v = gate_up_output.slice(dim=0, start=0, end=real_I(dims)).select(dim=1, index=0).slice(
                         dim=1, start=expert_k_idx, end=expert_k_idx + 1
                     )
                     nisa.tensor_scalar(
                         dst=act_v,
                         data=act_v,
                         op0=nl.multiply,
-                        operand0=expert_affinity_view.slice(dim=0, start=0, end=dims.I),
+                        operand0=expert_affinity_view.slice(dim=0, start=0, end=real_I(dims)),
                     )
 
             if noswap_down:
                 noswap_down_accumulate(
-                    act=gate_up_output.slice(dim=0, start=0, end=dims.I)
+                    act=gate_up_output.slice(dim=0, start=0, end=real_I(dims))
                     .select(dim=1, index=0)
                     .slice(dim=1, start=expert_k_idx, end=expert_k_idx + 1),
                     down_w=params.down_proj_weights_tensor,
