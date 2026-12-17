@@ -22,7 +22,9 @@ def lm_head_tkg(x, w_t):
     P, QW, QD, C = 128, 32, 4, 256
     nH = H // P
     G = QD * C
-    out = nl.ndarray((1, V), dtype=nl.float32, buffer=nl.shared_hbm, name="qv_lm_logits")
+    # bf16 logits, as the stock lm_head's output (its near-ties break the same way; a cast outside the kernel was
+    # folded away by the compiler)
+    out = nl.ndarray((1, V), dtype=w_t.dtype, buffer=nl.shared_hbm, name="qv_lm_logits")
     Vc = -(-V // n_prgs)
     v_lo, v_hi = prg_id * Vc, min(V, (prg_id + 1) * Vc)
 
@@ -42,7 +44,7 @@ def lm_head_tkg(x, w_t):
                 cw = min(C, gw - q * C)
                 nisa.nc_matmul(ps[nl.ds(QW * q, 1), 0:cw], x_sb[0:P, t:t + 1], w_sb[0:P, t, q * C:q * C + cw],
                                tile_position=(0, QW * q), tile_size=(P, QW), accumulate=(t > 0))
-        st = nl.ndarray((P, C), dtype=nl.float32, buffer=nl.sbuf, name=f"qv_lm_st{g0}")
+        st = nl.ndarray((P, C), dtype=w_t.dtype, buffer=nl.sbuf, name=f"qv_lm_st{g0}")
         nisa.tensor_copy(dst=st, src=ps)
         for q in range(nq):
             cw = min(C, gw - q * C)
