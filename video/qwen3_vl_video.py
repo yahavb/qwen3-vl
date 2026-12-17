@@ -16,6 +16,7 @@ Ported from Muse-Glimmer-30B's muse_compile.py / muse_inputs.py. What differs fo
    p + rope_delta on the three rope axes.
 """
 import hashlib
+import os as _os
 import time
 
 import numpy as np
@@ -347,8 +348,12 @@ def _tp_moe_forward(self, hidden_states):
 
     b, t, h = hidden_states.shape
     x = hidden_states.view(-1, h)
-    out = _moe_local(self, x, use_nki=x.shape[0] <= 8 and x.device.type == "neuron")
-    out = fc.all_reduce(out.reshape(-1, h).contiguous(), "sum", torch.distributed.group.WORLD)
+    use_nki = x.shape[0] <= 8 and x.device.type == "neuron"
+    # timing ablations on the decode graph only (QV_ABLATE: no_experts / no_moe_allreduce): wrong output, cost of a part
+    ablate = _os.environ.get("QV_ABLATE", "") if use_nki else ""
+    out = x * 0.5 if ablate == "no_experts" else _moe_local(self, x, use_nki=use_nki)
+    if ablate != "no_moe_allreduce":
+        out = fc.all_reduce(out.reshape(-1, h).contiguous(), "sum", torch.distributed.group.WORLD)
     return out.reshape(b, t, h)
 
 
