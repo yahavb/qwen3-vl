@@ -14,7 +14,7 @@ p.add_argument("--experts", type=int, default=128)
 p.add_argument("--hidden", type=int, default=2048)
 p.add_argument("--inter", type=int, default=48)
 p.add_argument("--top-k", type=int, default=8)
-args = p.parse_args()
+args, _ = p.parse_known_args()
 
 import nki  # noqa: E402
 import nki.language as nl  # noqa: E402
