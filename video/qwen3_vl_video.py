@@ -307,11 +307,21 @@ def to_tp_experts(model):
 
 
 def _moe_tkg_selective(hidden, gate_up, down, affinities, index):
+    import contextlib
+
+    import kmm  # the text track's in-trace swaps (QWEN3_VL_MOE_DOWN_NOSWAP / _FUSED_GATE_UP / _GATE_UP_COLTILE)
     from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
     from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 
-    return moe_tkg(hidden, gate_up, down, affinities, index, is_all_expert=False, activation_fn=ActFnType.SiLU,
-                   expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
+    if kmm.fused_enabled():
+        patch = kmm.fused_gate_up()
+    elif kmm.enabled():
+        patch = kmm.column_tiled_gate_up()
+    else:
+        patch = contextlib.nullcontext()
+    with patch:
+        return moe_tkg(hidden, gate_up, down, affinities, index, is_all_expert=False, activation_fn=ActFnType.SiLU,
+                       expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
 
 
 _NKI = {}

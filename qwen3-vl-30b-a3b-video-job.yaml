@@ -74,7 +74,7 @@ spec:
 
               mkdir -p /tmp/results
               for RUNG in $RUNGS; do
-                ABL=""
+                ABL=""; KENV=""
                 case "$RUNG" in
                   V3) FLAGS="" ;;
                   V4) FLAGS="--compile --vision eager" ;;
@@ -84,6 +84,9 @@ spec:
                   P5N) FLAGS="--compile --vision compile --experts tp_nki" ;;
                   # V5F: V5N with the decode's post-attention norm + router + experts fused in one moe_block_tkg call
                   V5F) FLAGS="--compile --vision compile --experts tp_fused" ;;
+                  # V5D: V5N with the text track's non-swap down projection inside moe_tkg (activation stationary,
+                  # 512 H columns per matmul, routed experts summed in one PSUM), swapped in at trace time
+                  V5D) FLAGS="--compile --vision compile --experts tp_nki"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   # D5N: P5N with the device profile (what runs inside each graph), 4 new tokens; 24 of 48 decoder layers, as the
                   # full model leaves no HBM for the profiler buffers (30.1 of ~35 GB used, profiler wants 2.4 GB a core)
                   D5N) FLAGS="--compile --vision compile --experts tp_nki --text-layers 24" ;;
@@ -109,7 +112,13 @@ spec:
                   SYSTRACE=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$SYSTRACE"; echo "PROFILE dir $SYSTRACE"
                   PROF_ENV="NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=1 NEURON_RT_INSPECT_DEVICE_PROFILE=0 NEURON_RT_INSPECT_OUTPUT_DIR=$SYSTRACE"
                 fi
-                env $PROF_ENV QV_ABLATE="$ABL" torchrun --nproc_per_node="$TP_DEGREE" --master_port=29500 \
+                # a kernel swap or ablation set by env leaves the torch graph unchanged: its own compile cache, never a stale NEFF
+                VARIANT=$(echo "$ABL $KENV" | tr -c 'A-Za-z0-9\n' '_' | sed 's/^_*//; s/_*$//')
+                CC=/cache/video/cc/$CODE_HASH${VARIANT:+/$VARIANT}
+                export TORCH_NEURONX_NEFF_CACHE_DIR=$CC/neff TORCH_NEURONX_HLO_CACHE_DIR=$CC/hlo NKI_COMPILE_CACHE_URL=$CC/nki NEURON_COMPILE_CACHE_URL=$CC/neuron
+                mkdir -p "$TORCH_NEURONX_NEFF_CACHE_DIR" "$TORCH_NEURONX_HLO_CACHE_DIR" "$NKI_COMPILE_CACHE_URL" "$NEURON_COMPILE_CACHE_URL"
+                echo "RUNG CACHE $CC ($(find $CC -maxdepth 2 -type f | wc -l) top files) env: ${KENV:-none}"
+                env $PROF_ENV $KENV QV_ABLATE="$ABL" torchrun --nproc_per_node="$TP_DEGREE" --master_port=29500 \
                   video/run_qwen3_vl_moe_video.py $FLAGS --video "$VIDEO" --video-frames "$VIDEO_FRAMES" \
                   --max-new-tokens "$RUNG_TOKENS" 2>&1 | tee "/tmp/results/rung_$RUNG.txt" \
                   || echo "████ RUNG $RUNG FAILED ████"
