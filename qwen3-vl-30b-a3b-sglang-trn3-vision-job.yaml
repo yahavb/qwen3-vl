@@ -127,6 +127,11 @@ spec:
               [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
 
               kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true
+              if [ -n "${SGLANG_NEURON_HOST_TRACE:-}" ] && [ -s "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" ]; then
+                echo "════════ HOST TRACE (TP0: each prefill step and the median per operation) ════════"
+                python3 scripts/host_trace_summary.py "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" || true
+                mkdir -p /cache/reference && cp "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" "/cache/reference/host_rank0_${PLUGIN_SHA}.tsv" || true
+              fi
               echo "════════ SERVER LOG (errors / tail) ════════"
               grep -iE "error|traceback|exception" /tmp/sglang_server.log | head -20 || true
               tail -20 /tmp/sglang_server.log
@@ -202,6 +207,11 @@ spec:
             - {name: QWEN3_VL_MOE_LOAD_SPREAD, value: "1"}
             # log each vision tower call's time (one device sync before the prefill)
             - {name: QWEN3_VL_VISION_TIMING, value: "1"}
+            # the scheduler loop's host timeline on TP0 (launch, submit, fences, the wait for outputs) and, inside the
+            # prefill step, the vision tower and the input build; summarized after the server stops
+            - {name: SGLANG_NEURON_HOST_TRACE, value: "/tmp/host_trace"}
+            - {name: SGLANG_NEURON_HOST_TRACE_RANKS, value: "0"}
+            - {name: SGLANG_NEURON_HOST_TRACE_SPANS, value: "sglang_neuron.models.qwen3_vl_moe.vision.VisionEncoder.run,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.build_model_inputs,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.run_prefill"}
             - {name: GATE_TOKENS, value: "128"}
             - {name: BENCH_C, value: "1 6 13"}
             - {name: BENCH_REQUESTS, value: "3"}
