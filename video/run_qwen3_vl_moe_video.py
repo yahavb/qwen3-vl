@@ -119,6 +119,17 @@ if os.environ.get("QV_LOGITS_LOCAL", "0") == "1":
     ok = qv.setup_local_logits(model)
     if rank0:
         print(f"LOGITS local top-2 per vocab shard: {ok}")
+    with torch.inference_mode():
+        torch.manual_seed(0)
+        for trial in range(3):
+            hh = (torch.randn(1, 1, model.config.text_config.hidden_size) * 2.0).to(model.dtype).to(dev)
+            a_i, a_m = qv._logits_local(model, hh)
+            w_save, model.qv_lm_w = model.qv_lm_w, None
+            b_i, b_m = qv._logits(model, hh)
+            model.qv_lm_w = w_save
+            if rank0:
+                print(f"LOGITS CHECK {trial}: local id {a_i.item()} margin {a_m.item():.4f} | stock id {b_i.item()} "
+                      f"margin {b_m.item():.4f}")
 step = qv.make_step(model, compile=args.compile)
 mm_prefill = qv.make_prefill(model, compile=args.compile)
 vision = qv.make_vision(model, pv, grid.to(dev), compile=args.vision == "compile")
