@@ -73,6 +73,8 @@ spec:
               python3 -c 'from vllm import ModelRegistry; import qwen3_vl_moe_text_neuron.plugin as p; p.register(); import qwen3_vl_moe_text_neuron.factory as f; print("PROVENANCE plugin:", f.__file__)'
 
               t_mark "model download"
+              # one compile cache per layout: a restored precompile package from another layout fails with "NEFF ... neither on disk"
+              export VLLM_CACHE_ROOT="$VLLM_CACHE_ROOT/tp${TP_DEGREE}-sel${QWEN3_VL_MOE_SELECTIVE_DECODE:-0}-len${MAX_MODEL_LEN}"
               mkdir -p "$HF_HOME" "$VLLM_CACHE_ROOT" "$NKI_COMPILE_CACHE_URL"
               for d in nki-trace-cache-uid0 nki-intermediate-cache; do
                 mkdir -p "/cache/vllm/var_tmp/$d" && rm -rf "/var/tmp/$d" && ln -s "/cache/vllm/var_tmp/$d" "/var/tmp/$d"
