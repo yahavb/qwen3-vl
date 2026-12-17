@@ -88,8 +88,10 @@ def _selective_forward_decode(moe):
             expert_down_weights=moe.down_proj_weight, top_k=moe.num_experts_per_token, eps=moe.rms_norm_eps,
             router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=moe.norm_topk_prob,
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE, hidden_act_fn=ActFnType.SiLU,
-            router_mm_dtype=nl.bfloat16, is_all_expert=False, skip_router_logits=True,
+            router_mm_dtype=nl.bfloat16, is_all_expert=False, skip_router_logits=False,
         )
+        if isinstance(output, (tuple, list)):  # (output, router_logits) when skip_router_logits=False
+            output = output[0]
         output = output.reshape(hidden_states.shape)
         if moe.moe_group.world_size > 1:
             output = moe.moe_group.all_reduce(output)
