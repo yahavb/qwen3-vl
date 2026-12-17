@@ -38,6 +38,7 @@ spec:
                 done
                 sleep 20; kill $PQ 2>/dev/null || true
                 python3 scripts/pq_ops.py /tmp/pq || tail -5 /tmp/pq.log
+                python3 scripts/pq_wall.py /tmp/pq || true
               fi
               for S in $(find /tmp/prof -name ntrace.pb -printf '%h\n'); do
                 echo "SYSTRACE session $S"
