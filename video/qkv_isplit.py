@@ -26,6 +26,13 @@ def enabled() -> bool:
     return os.environ.get("QV_ATTN_QKV_ISPLIT", "0") == "1"
 
 
+def group_enabled() -> bool:
+    """QV_ATTN_QKV_ISPLIT_GROUP=1 (with QV_ATTN_BATCH_SHARD=1, attention split by KV head): each core computes only
+    its own KV group's Q/K/V columns and skips the swap. Valid only if each core's attention, K/V cache write and
+    downstream read only its own group's columns; the bench checks the output and both heads' cache rows."""
+    return os.environ.get("QV_ATTN_QKV_ISPLIT_GROUP", "0") == "1"
+
+
 @contextlib.contextmanager
 def qkv_i_split():
     import importlib
@@ -80,20 +87,33 @@ def qkv_i_split():
         W = weights[-1]  # [H, I] @ HBM
         ns, sid, H0, H1s, BxS, I = cfg.num_shards, cfg.shard_id, cfg.H0, cfg.H1 // 2, cfg.BxS, cfg.I
         Ih = I // ns
-        i0, i1 = sid * Ih, (1 - sid) * Ih
+        d, nq, nkv = cfg.d_head, cfg.n_q_heads, cfg.n_kv_heads
+        # group mode: this core's columns are its KV group's (q heads of group sid, K head sid, V head sid), the ones
+        # its half of a KV-head-sharded attention reads; no swap. Half mode: the column half, then swap.
+        group = (group_enabled() and d and nq and nkv == ns and nq % ns == 0 and (nq + 2 * nkv) * d == I)
+        if group:
+            qg = nq // ns
+            segs = [(sid * qg * d, qg * d), (nq * d + sid * d, d), ((nq + nkv) * d + sid * d, d)]
+        else:
+            segs = [(sid * Ih, Ih)]
         f, cd = cfg.array_tiling_factor, cfg.array_tiling_dim
         it = Ih // f if (Ih <= tkg.F_MAX * f and Ih % f == 0) else tkg.F_MAX
-        traced.append((cfg.H, I, Ih, f, it))
+        traced.append((cfg.H, I, Ih, f, it, "group" if group else "half"))
 
         out = sbm.alloc_heap((BxS, I), dtype=io_dtype, buffer=nl.sbuf)
         sbm.open_scope(name="qkv_isplit")
-        # this core's column half of every H row, in the hidden's column order: h = s*H0*H1s + h0*H1s + h1 sits at
-        # hidden_sb[h0, :, s*H1s + h1]
+        if group:  # the other group's columns are never read here; keep them finite
+            nisa.memset(out[0:BxS, 0:I], value=0)
+        # this core's columns of every H row, in the hidden's column order: h = s*H0*H1s + h0*H1s + h1 sits at
+        # hidden_sb[h0, :, s*H1s + h1]; local column l of w_sb is global column segs[k][0] + (l - local start of k)
         w_sb = sbm.alloc_stack((H0, ns, H1s, Ih), dtype=W.dtype, buffer=nl.sbuf, name="qkv_isplit_w")
         for s in range(ns):
-            src = W.reshape_dim(dim=0, shape=(ns, H0, H1s)).select(dim=0, index=s).slice(dim=2, start=i0,
-                                                                                            end=i0 + Ih)
-            nisa.dma_copy(dst=w_sb.select(dim=1, index=s), src=src, dge_mode=nisa.dge_mode.hwdge)
+            Ws = W.reshape_dim(dim=0, shape=(ns, H0, H1s)).select(dim=0, index=s)
+            lo = 0
+            for g0, n in segs:
+                nisa.dma_copy(dst=w_sb.select(dim=1, index=s).slice(dim=2, start=lo, end=lo + n),
+                              src=Ws.slice(dim=2, start=g0, end=g0 + n), dge_mode=nisa.dge_mode.hwdge)
+                lo += n
         n_groups = -(-Ih // (it * f))
         psums = [nl.ndarray((min(128, cd * f), it), dtype=nl.float32, buffer=nl.psum, name=f"qkv_isplit_ps{g}")
                  for g in range(n_groups)]
@@ -110,18 +130,31 @@ def qkv_i_split():
                         nisa.nc_matmul(psums[g][nl.ds(cd * c, BxS), 0:sz], x_tile, w_row.slice(dim=1, start=off,
                                                                                                end=off + sz),
                                        tile_position=(0, cd * c), tile_size=(H0, cd))
+        # evict: each local tile, cut at the segment boundaries, to its global columns
+        bounds, lo = [], 0
+        for g0, n in segs:
+            bounds.append((lo, lo + n, g0))
+            lo += n
+        k = 0
         for g in range(n_groups):
             for c in range(f):
                 off = (g * f + c) * it
                 if off >= Ih:
                     break
                 sz = min(it, Ih - off)
-                eng = nisa.engine.vector if c % 2 == 0 else nisa.engine.scalar
-                nisa.tensor_copy(out[0:BxS, nl.ds(i0 + off, sz)], psums[g][nl.ds(cd * c, BxS), 0:sz], engine=eng)
-        # swap halves with the other core: mine goes to its [i0, i0+Ih), its half lands in my [i1, i1+Ih)
-        other = 1 - sid
-        nisa.sendrecv(src=out[0:BxS, nl.ds(i0, Ih)], dst=out[0:BxS, nl.ds(i1, Ih)], send_to_rank=other,
-                      recv_from_rank=other, pipe_id=0)
+                for (a, b, g0) in bounds:
+                    p0, p1 = max(a, off), min(b, off + sz)
+                    if p0 >= p1:
+                        continue
+                    eng = nisa.engine.vector if k % 2 == 0 else nisa.engine.scalar
+                    k += 1
+                    nisa.tensor_copy(out[0:BxS, nl.ds(g0 + p0 - a, p1 - p0)],
+                                     psums[g][nl.ds(cd * c, BxS), (p0 - off):(p1 - off)], engine=eng)
+        if not group:
+            # swap halves with the other core: mine goes to its [i0, i0+Ih), its half lands in my [i1, i1+Ih)
+            i0, i1, other = sid * Ih, (1 - sid) * Ih, 1 - sid
+            nisa.sendrecv(src=out[0:BxS, nl.ds(i0, Ih)], dst=out[0:BxS, nl.ds(i1, Ih)], send_to_rank=other,
+                          recv_from_rank=other, pipe_id=0)
         sbm.close_scope()
         return out
 
@@ -134,5 +167,5 @@ def qkv_i_split():
         disp.qkv_tkg = orig_entry
         tkg._fused_norm_and_load = orig_load
         tkg._qkv_projection_sbuf_output = orig_proj
-        print(f"ATTN QKV ISPLIT traced: {len(traced)} projection(s) (H, I, I per core, array factor, i_tile) "
+        print(f"ATTN QKV ISPLIT traced: {len(traced)} projection(s) (H, I, I per core, array factor, i_tile, mode) "
               f"{sorted(set(traced))}", flush=True)

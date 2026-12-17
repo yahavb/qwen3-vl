@@ -155,7 +155,7 @@ per_us = (time.time() - t0) / args.iters / L * 1e6
 w_bytes = (H * NQKV + QH * D * H) * 2
 kv_bytes = 2 * KH * (POS + 1) * D * 2
 floor_us = (w_bytes + kv_bytes) / (args.hbm_tbs * 1e12) * 1e6
-tag = ",".join([args.path] + [k for k in ("QV_ATTN_HWDGE", "QV_ATTN_QKV_ICOL", "QV_ATTN_QKV_ISPLIT", "QV_ATTN_BATCH_SHARD") if os.environ.get(k) == "1"])
+tag = ",".join([args.path] + [k for k in ("QV_ATTN_HWDGE", "QV_ATTN_QKV_ICOL", "QV_ATTN_QKV_ISPLIT", "QV_ATTN_BATCH_SHARD", "QV_ATTN_QKV_ISPLIT_GROUP") if os.environ.get(k) == "1"])
 print(f"BENCH attn_tkg [{tag}] H={H} qh={QH} kvh={KH} d={D} S={S} pos={POS}: {per_us:.1f} us/layer over {L} "
       f"layers x {args.iters} iters; reads {(w_bytes + kv_bytes) / 1e6:.1f} MB -> "
       f"{(w_bytes + kv_bytes) / per_us / 1e6:.3f} TB/s; floor {floor_us:.1f} us at {args.hbm_tbs} TB/s "
@@ -180,4 +180,5 @@ o = torch.einsum("hs,hsd->hd", sc.softmax(-1), V.repeat_interleave(grp, 0)[:, : 
 o_ref = o @ w_out[0].float()
 cosv = lambda a, b: F.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()  # noqa: E731
 print(f"BENCH CHECK [{args.path}] out cosine {cosv(o_dev, o_ref):.6f} max|d| {(o_dev - o_ref).abs().max().item():.4f}; "
-      f"K row cosine {cosv(k_dev, k):.6f}; V row cosine {cosv(v_dev, v):.6f}")
+      f"K row cosine {cosv(k_dev, k):.6f}; V row cosine {cosv(v_dev, v):.6f}; per KV head K/V "
+      + " ".join(f"{cosv(k_dev[h], k[h]):.6f}/{cosv(v_dev[h], v[h]):.6f}" for h in range(KH)))

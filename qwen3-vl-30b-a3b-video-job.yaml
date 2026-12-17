@@ -127,6 +127,8 @@ spec:
                   V5XAF) FLAGS="--compile --vision compile --experts tp_fused --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   A24XAB) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1" ;;
                   V5XAB) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1" ;;
+                  A24XAG) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1" ;;
+                  V5XAG) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1" ;;
                   V5XAI) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   V5XAH) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1" ;;
                   A24XA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
@@ -156,6 +158,8 @@ spec:
                   BAS|BASP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1" ;;
                   # BAB*: BAS with the attention core split across the 2 cores by KV head instead of by context
                   BAB|BABP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1" ;;
+                  # BAG*: BAB with each core computing only its own KV group's Q/K/V columns (no swap after QKV)
+                  BAG|BAGP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1" ;;
                   BD|BDP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
                 esac
