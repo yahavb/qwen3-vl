@@ -1,0 +1,60 @@
+# One rank's Qwen3-VL-30B-A3B prefill MoE kernel (sglang-neuron moe_cte, bf16) on one logical NeuronCore of one trn3
+# device, at the served layout (128 experts x 48 columns) and at expert-parallel layouts, to size the MoE's share of
+# the prefill step and test whether splitting the experts over the ranks shrinks it (scripts/moe_prefill_bench.py).
+#
+#   kubectl delete job qwen3-vl-30b-a3b-moe-prefill-bench --ignore-not-found
+#   kubectl apply -f qwen3-vl-30b-a3b-moe-prefill-bench-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-vl-30b-a3b-moe-prefill-bench
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: qwen3-vl-30b-a3b-moe-prefill-bench
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+      resourceClaims:
+        - name: neuron
+          resourceClaimTemplateName: s-lnc2
+      containers:
+        - name: bench
+          image: public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              set -euo pipefail
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $(git rev-parse HEAD) — $(git log -1 --pretty=%s)"
+              git clone -q -b "$PLUGIN_BRANCH" "$PLUGIN_REPO" /tmp/sglang-neuron
+              echo "PROVENANCE sglang-neuron: branch $PLUGIN_BRANCH commit $(git -C /tmp/sglang-neuron rev-parse HEAD)"
+              python3 -m pip uninstall -y -q sglang-neuron 2>&1 | tail -2 || true
+              python3 -m pip install -q --no-deps --no-build-isolation -e /tmp/sglang-neuron 2>&1 | tail -3
+              export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/moe-bench/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/moe-bench/hlo
+              timeout 3000 python3 scripts/moe_prefill_bench.py --cases "$CASES" || echo "MOEBENCH EXIT $?"
+              echo "════════ MOEBENCH DONE ════════"
+          resources:
+            claims:
+              - name: neuron
+            requests: {cpu: 8, memory: 64Gi}
+            limits: {cpu: 16, memory: 128Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache}
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: NEURON_RT_VISIBLE_CORES, value: "0"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "vision"}
+            - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
+            - {name: PLUGIN_BRANCH, value: "vision"}
+            - {name: CASES, value: "cur512_one,cur512_87,cur2048_1401,cur2048_one,ep16_2048_1401,ep16_512_87,ep4tp4_2048_1401"}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
