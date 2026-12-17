@@ -88,7 +88,7 @@ per_call_us = (time.time() - t0) / args.iters / L * 1e6
 gu_bytes = K * H * 2 * I * 2
 dn_bytes = K * I * H * 2
 floor_us = (gu_bytes + dn_bytes) / (args.hbm_tbs * 1e12) * 1e6
-env = ",".join(k for k in ("QWEN3_VL_MOE_DOWN_NOSWAP", "QWEN3_VL_MOE_GATE_UP_COLTILE", "QWEN3_VL_MOE_FUSED_GATE_UP")
+env = ",".join(k for k in ("QWEN3_VL_MOE_DOWN_NOSWAP", "QWEN3_VL_MOE_GATE_UP_COLTILE", "QWEN3_VL_MOE_FUSED_GATE_UP", "QWEN3_VL_MOE_PREFETCH_EXPERTS")
                if os.environ.get(k) == "1") or "stock"
 print(f"BENCH moe_tkg selective [{env}] E={E} H={H} I={I} K={K}: {per_call_us:.2f} us/call over {L} layers x "
       f"{args.iters} iters; reads {(gu_bytes + dn_bytes) / 1e6:.2f} MB (gate/up {gu_bytes / 1e6:.2f}) -> "
