@@ -171,6 +171,8 @@ spec:
                   BKB|BKBP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
                   # BKD*: BKB with the down row stored straight to HBM (no transposes out and back)
                   BKD|BKDP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_DIRECT_STORE=1" ;;
+                  # BLM*: single-process check + timing of the decode lm_head kernel (video/lm_head_tkg.py)
+                  BLM|BLMP) FLAGS=""; BENCH="scripts/bench_lm_head.py" ;;
                   # BKL*: BKD with each group's exchange/silu/multiplies on 128 lanes
                   BKL|BKLP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_DIRECT_STORE=1 QV_BX_LANES=1" ;;
                   # BA*: single-core decode attention bench (scripts/bench_attn_tkg.py): the model's torch math / nkilib attention_block_tkg
