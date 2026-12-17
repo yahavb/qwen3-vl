@@ -103,6 +103,13 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
     import fused_gate_up as _fgu
 
     _fgu.ACC_QUADS = QD if pack else 1  # noswap_down_store sums acc rows 0/32/64/96
+    pack_reduce = _os.environ.get("QV_BX_PACK_REDUCE", "pe")  # pe | vector
+    sel = None
+    if pack and pack_reduce == "pe":
+        sel = sbm.alloc_stack((P0, 1), dtype=nl.bfloat16, name="bx_sel", buffer=nl.sbuf)
+        nisa.memset(sel, value=0.0)
+        for q in range(QD):
+            nisa.memset(sel[QW * q:QW * q + 1, 0:1], value=1.0)
     if _os.environ.get("QV_BX_LOADS_ONLY", "0") == "1":
         # timing only (wrong output): the same weight loads, no compute; one tiny matmul per group keeps each load
         # consumed and acc written
@@ -160,12 +167,23 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
                                    gu_w[k0 + e].select(dim=1, index=h1).slice(dim=1, start=c, end=c + size),
                                    accumulate=(h1 > 0))
         gu = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_gu{k0}", buffer=nl.sbuf, align=4)
-        for b in range(len(gu_ps)):
-            lo, hi = b * n, min(g * W, (b + 1) * n)
-            nisa.tensor_copy(dst=gu[0:1, lo:hi], src=gu_ps[b][0:1, 0:hi - lo])
-            for q in range(1, min(QD, H1s) if pack else 1):
-                nisa.tensor_tensor(dst=gu[0:1, lo:hi], data1=gu[0:1, lo:hi], data2=gu_ps[b][nl.ds(QW * q, 1), 0:hi - lo],
-                                   op=nl.add)
+        if pack and pack_reduce == "pe":
+            # the quadrant rows summed on the PE: all 128 PSUM rows to SBUF bf16 in one 128-lane copy, then one
+            # matmul with a 0/1 selector [128, 1] (ones at rows 0/32/64/96) back into row 0 (single-lane vector
+            # adds of 3 rows were 55% of the time)
+            for b in range(len(gu_ps)):
+                lo, hi = b * n, min(g * W, (b + 1) * n)
+                q_sb = sbm.alloc_stack((P0, n), dtype=nl.bfloat16, name=f"bx_q{k0}_{b}", buffer=nl.sbuf)
+                nisa.tensor_copy(dst=q_sb[0:P0, 0:hi - lo], src=gu_ps[b][0:P0, 0:hi - lo])
+                nisa.nc_matmul(gu_ps[b][0:1, 0:hi - lo], sel, q_sb[0:P0, 0:hi - lo], accumulate=False)
+                nisa.tensor_copy(dst=gu[0:1, lo:hi], src=gu_ps[b][0:1, 0:hi - lo])
+        else:
+            for b in range(len(gu_ps)):
+                lo, hi = b * n, min(g * W, (b + 1) * n)
+                nisa.tensor_copy(dst=gu[0:1, lo:hi], src=gu_ps[b][0:1, 0:hi - lo])
+                for q in range(1, min(QD, H1s) if pack else 1):
+                    nisa.tensor_tensor(dst=gu[0:1, lo:hi], data1=gu[0:1, lo:hi],
+                                       data2=gu_ps[b][nl.ds(QW * q, 1), 0:hi - lo], op=nl.add)
         if dims.num_shards > 1:
             recv = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_recv{k0}", buffer=nl.sbuf, align=4)
             nisa.sendrecv(src=gu, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id),

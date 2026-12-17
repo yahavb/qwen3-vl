@@ -103,6 +103,7 @@ spec:
                   # BXK*: four matmuls side by side in the PE array (quadrants) for gate/up and down
                   BXK|BXKP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_PACK=1" ;;
                   BXKC) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_PACK=1 QV_BX_COMPUTE_ONLY=1" ;;
+                  BXKV) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_PACK=1 QV_BX_PACK_REDUCE=vector" ;;
                   V5K) FLAGS="--compile --vision compile --experts tp_nki"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_PACK=1" ;;
                   BXG1B3) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_G=1 QV_BX_BUFS=3" ;;
                   BXG1B4) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_G=1 QV_BX_BUFS=4" ;;
