@@ -14,6 +14,9 @@ find "$DIR" -name '*.ntff' | while read -r ntff; do
   stem=$(basename "$ntff" .ntff); stem=${stem%%_rank_*}
   # the runtime names a profiled program's pair <id>_vnc_<n>.ntff and neff_<id>_vnc_<n>.neff
   neff=$(find "$DIR" \( -name "${stem}.neff" -o -name "neff_${stem}.neff" \) | head -1)
+  # a session's profile (profile_nc_<n>_session_<m>.ntff) beside the NEFFs it ran: the largest NEFF that is not a
+  # barrier is the program under test
+  [ -z "$neff" ] && neff=$(find "$DIR" -name '*.neff' ! -name 'barrier*' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
   [ -z "$neff" ] && { echo "PROFILE $stem: no neff"; continue; }
   echo "PROFILE pair: $(basename "$neff") + $(basename "$ntff") ($(wc -c < "$ntff") bytes)"
   timeout 3000 "$PROF" view -n "$neff" -s "$ntff" --output-format summary-json > "$OUT/$stem.json" 2> "$OUT/$stem.err" || \
