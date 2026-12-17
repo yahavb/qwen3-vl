@@ -34,6 +34,9 @@ p.add_argument("--vision", choices=["eager", "compile"], default="eager")
 p.add_argument("--experts", choices=["ep", "tp_nki"], default="ep",
                help="with --compile: ep = loaded EP layout, static gather (decode) / dense (prefill); tp_nki = experts "
                     "re-sharded on the intermediate dim after load, nkilib moe_tkg selective decode")
+p.add_argument("--text-layers", type=int, default=0,
+               help="load only the first N decoder layers (profiling: same per-layer graph, room for profiler buffers; "
+                    "the answer is then meaningless)")
 args = p.parse_args()
 
 # Process group WITHOUT device_id (transformers passes it -> DeviceMesh split_group(), which the neuron backend lacks).
@@ -44,8 +47,17 @@ rank0 = torch.distributed.get_rank() == 0
 
 processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REV)
 t_load = time.time()
+extra = {}
+if args.text_layers:
+    from transformers import AutoConfig
+
+    cfg = AutoConfig.from_pretrained(MODEL_ID, revision=MODEL_REV)
+    cfg.text_config.num_hidden_layers = args.text_layers
+    if getattr(cfg.text_config, "layer_types", None):
+        cfg.text_config.layer_types = cfg.text_config.layer_types[:args.text_layers]
+    extra["config"] = cfg
 model = AutoModelForImageTextToText.from_pretrained(
-    MODEL_ID, revision=MODEL_REV, dtype=torch.bfloat16,
+    MODEL_ID, revision=MODEL_REV, dtype=torch.bfloat16, **extra,
     distributed_config=DistributedConfig(tp_size=tp, ep_size=tp, ep_implementation="all_reduce"),
     experts_implementation="neuron_static" if args.compile else "eager",
 ).eval()
