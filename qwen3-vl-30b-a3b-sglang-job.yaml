@@ -68,6 +68,11 @@ spec:
               echo "PROVENANCE sglang-neuron: $PLUGIN_REPO branch $PLUGIN_BRANCH commit $(git -C /tmp/sglang-neuron rev-parse HEAD) — $(git -C /tmp/sglang-neuron log -1 --pretty=%s)"
               python3 -c 'import importlib.metadata as m; print("PROVENANCE before:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "neuronx-cc", "transformers")})' || true
               # the plugin's code only: the image's SGLang, torch and Neuron SDK stay as shipped
+              # one compile cache per plugin commit: the plugin refuses a cache built from other NKI kernel sources
+              PLUGIN_SHA=$(git -C /tmp/sglang-neuron rev-parse --short HEAD)
+              export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/sglang/$PLUGIN_SHA/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/sglang/$PLUGIN_SHA/hlo \
+                NKI_COMPILE_CACHE_URL=/cache/sglang/$PLUGIN_SHA/nki
+              echo "PROVENANCE compile cache: /cache/sglang/$PLUGIN_SHA"
               python3 -m pip uninstall -y -q sglang-neuron 2>&1 | tail -2 || true
               python3 -m pip install -q --no-deps --no-build-isolation -e /tmp/sglang-neuron 2>&1 | tail -3
               python3 -c 'import importlib.metadata as m, sglang_neuron; print("PROVENANCE after:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "transformers")}, "| sglang_neuron at", sglang_neuron.__path__[0])'
