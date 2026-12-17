@@ -25,21 +25,28 @@ spec:
               mkdir -p /tmp/prof && cp "/cache/profile/$PROFILE_TAR" /tmp/p.tar && tar -xf /tmp/p.tar -C /tmp/prof
               SUMMARY_TEXT=1 bash scripts/profile_programs.sh /tmp/prof 2>&1 | grep -E "PROFILE|percent|total_time|matmul_instruction_count|_bytes" || true
               NTFF=$(find /tmp/prof -name '*.ntff' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
-              NEFF=$(find /tmp/prof -name '*.neff' ! -name 'barrier*' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
-              if [ -n "$NTFF" ] && [ -n "$NEFF" ]; then
-                echo "PQ pair $NEFF + $NTFF"
-                timeout 2400 neuron-explorer view -n "$NEFF" -s "$NTFF" --output-format parquet --output-file /tmp/pq \
-                  --ignore-instruction-hierarchy --ignore-event-trace > /tmp/pq.log 2>&1 &
+              # a session ntff can hold several graphs: try each non-barrier NEFF (largest first, PQ_NEFFS of them)
+              # and attribute every one the ntff accepts; a mismatch fails at load in seconds
+              i=0
+              for NEFF in $(find /tmp/prof -name '*.neff' ! -name 'barrier*' -printf '%s %p\n' | sort -rn | head -${PQ_NEFFS:-6} | cut -d' ' -f2); do
+                [ -n "$NTFF" ] || break
+                i=$((i+1)); OUT=/tmp/pq_$i
+                echo "PQ try $NEFF ($(wc -c < "$NEFF") bytes) + $NTFF"
+                timeout 2400 neuron-explorer view -n "$NEFF" -s "$NTFF" --output-format parquet --output-file $OUT \
+                  --ignore-instruction-hierarchy --ignore-event-trace > /tmp/pq_$i.log 2>&1 &
                 PQ=$!
-                for i in $(seq 1 450); do
+                for k in $(seq 1 450); do
                   sleep 5
-                  [ -f /tmp/pq/Instruction.parquet ] && python3 -c "import pyarrow.parquet as p; assert p.read_table('/tmp/pq/Instruction.parquet').num_rows > 0" 2>/dev/null && break
+                  grep -q "NEFF/NTFF mismatch" /tmp/pq_$i.log && break
+                  [ -f $OUT/Instruction.parquet ] && python3 -c "import pyarrow.parquet as p; assert p.read_table('$OUT/Instruction.parquet').num_rows > 0" 2>/dev/null && break
                   kill -0 $PQ 2>/dev/null || break
                 done
+                if grep -q "NEFF/NTFF mismatch" /tmp/pq_$i.log; then kill $PQ 2>/dev/null || true; echo "PQ mismatch, next"; continue; fi
                 sleep 20; kill $PQ 2>/dev/null || true
-                python3 scripts/pq_ops.py /tmp/pq || tail -5 /tmp/pq.log
-                python3 scripts/pq_wall.py /tmp/pq || true
-              fi
+                echo "PQ pair $NEFF"
+                python3 scripts/pq_ops.py $OUT | grep -E "^PQ engine|nki_source_location" | head -40 || tail -5 /tmp/pq_$i.log
+                python3 scripts/pq_wall.py $OUT || tail -5 /tmp/pq_$i.log
+              done
               for S in $(find /tmp/prof -name ntrace.pb -printf '%h\n'); do
                 echo "SYSTRACE session $S"
                 timeout 2400 neuron-explorer view -d "$S" --output-format parquet --output-file /tmp/sys_pq --ingest-only > /tmp/sys.log 2>&1 || tail -5 /tmp/sys.log
