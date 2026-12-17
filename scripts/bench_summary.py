@@ -2,7 +2,8 @@
 import json
 import sys
 
-d = json.load(open(sys.argv[1]))
+raw = open(sys.argv[1]).read()  # view prints a banner line before the JSON
+d = json.JSONDecoder().raw_decode(raw[raw.index("{"):])[0]
 d = d[0] if isinstance(d, list) else d
 flat = {}
 

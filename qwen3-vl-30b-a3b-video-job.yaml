@@ -146,10 +146,10 @@ spec:
                       cp "$NEFF" "$BPROF/bench.neff"
                       ( cd "$BPROF" && timeout 1200 neuron-explorer capture -n bench.neff -s bench.ntff --profile-nth-exec=2 --enable-dge-notifs \
                           > capture.log 2>&1 ) || tail -5 "$BPROF/capture.log"
-                      echo "BENCH PROFILE ntff $(stat -c %s "$BPROF/bench.ntff" 2>/dev/null) B"
-                      neuron-explorer view -n "$BPROF/bench.neff" -s "$BPROF/bench.ntff" --output-format summary-json \
+                      NT=$(ls "$BPROF"/bench*.ntff 2>/dev/null | head -1); echo "BENCH PROFILE ntff $NT $(stat -c %s "$NT" 2>/dev/null) B"
+                      neuron-explorer view -n "$BPROF/bench.neff" -s "$NT" --output-format summary-json \
                         > "$BPROF/summary.json" 2> "$BPROF/view.log" || tail -3 "$BPROF/view.log"
-                      neuron-explorer view -n "$BPROF/bench.neff" -s "$BPROF/bench.ntff" --output-format summary-text \
+                      neuron-explorer view -n "$BPROF/bench.neff" -s "$NT" --output-format summary-text \
                         > "$BPROF/summary.txt" 2>> "$BPROF/view.log" || true
                       python3 scripts/bench_summary.py "$BPROF/summary.json" || true
                     fi
