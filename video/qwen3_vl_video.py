@@ -328,6 +328,61 @@ def _selective_kernel():
     return _NKI["moe"]
 
 
+def _fused_kernel(eps, top_k):
+    """nkilib moe_block_tkg (selective): post-attention RMSNorm + router softmax/top-k/renorm + experts, one call."""
+    key = ("fused", eps, top_k)
+    if key not in _NKI:
+        import nki
+        import nki.language as nl
+        from torch_neuronx.nki_hop import wrap_nki
+
+        def fused(hidden, gamma, router_t, gate_up, down):
+            from nkilib.core.moe_block.moe_block_tkg import moe_block_tkg
+            from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, RouterActFnType
+
+            return moe_block_tkg(inp=hidden, gamma=gamma, router_weights=router_t, expert_gate_up_weights=gate_up,
+                                 expert_down_weights=down, eps=eps, top_k=top_k,
+                                 router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=True,
+                                 expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+                                 hidden_act_fn=ActFnType.SiLU, router_mm_dtype=nl.bfloat16, is_all_expert=False,
+                                 skip_router_logits=True)
+
+        _NKI[key] = wrap_nki(nki.jit(fused))[int(_os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
+    return _NKI[key]
+
+
+def _is_decode(x):
+    return x.shape[0] <= 8 and x.device.type == "neuron"
+
+
+def _fused_norm_forward(self, hidden_states):
+    """post_attention_layernorm: identity on the decode graph (moe_block_tkg applies it), stock elsewhere."""
+    if _is_decode(hidden_states.reshape(-1, hidden_states.shape[-1])):
+        return hidden_states
+    return type(self).forward(self, hidden_states)
+
+
+def _moe_fused_local(self, x):
+    """x [T, H] BEFORE post_attention_layernorm -> this rank's TP partial, one moe_block_tkg call."""
+    out = _fused_kernel(self.nk_eps, self.nk_top_k)(x.unsqueeze(0), self.nk_gamma, self.nk_router_t,
+                                                     self.nk_gate_up, self.nk_down)
+    out = out[0] if isinstance(out, (tuple, list)) else out
+    return out.reshape(x.shape).to(x.dtype)
+
+
+def to_fused_experts(model):
+    """After to_tp_experts: the decode MoE block (norm + router + experts) as one nkilib moe_block_tkg call."""
+    cfg = model.config.text_config
+    for layer in model.model.language_model.layers:
+        mlp, norm = layer.mlp, layer.post_attention_layernorm
+        w = mlp.gate.weight.detach()
+        w = w.to_local() if hasattr(w, "to_local") else w
+        mlp.nk_router_t = w.t().contiguous()  # [H, E]
+        mlp.nk_gamma = norm.weight.detach().float().unsqueeze(0).contiguous()  # [1, H]
+        mlp.nk_eps, mlp.nk_top_k, mlp.nk_fused = float(norm.variance_epsilon), int(cfg.num_experts_per_tok), True
+        norm.forward = _fused_norm_forward.__get__(norm)
+
+
 def _moe_local(self, x, use_nki):
     """This rank's TP partial of the MoE block on x [T, H] (before the all-reduce)."""
     _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
@@ -348,13 +403,33 @@ def _tp_moe_forward(self, hidden_states):
 
     b, t, h = hidden_states.shape
     x = hidden_states.view(-1, h)
-    use_nki = x.shape[0] <= 8 and x.device.type == "neuron"
+    use_nki = _is_decode(x)
     # timing ablations on the decode graph only (QV_ABLATE: no_experts / no_moe_allreduce): wrong output, cost of a part
     ablate = _os.environ.get("QV_ABLATE", "") if use_nki else ""
-    out = x * 0.5 if ablate == "no_experts" else _moe_local(self, x, use_nki=use_nki)
+    if ablate == "no_experts":
+        out = x * 0.5
+    elif use_nki and getattr(self, "nk_fused", False):
+        out = _moe_fused_local(self, x)
+    else:
+        out = _moe_local(self, x, use_nki=use_nki)
     if ablate != "no_moe_allreduce":
         out = fc.all_reduce(out.reshape(-1, h).contiguous(), "sum", torch.distributed.group.WORLD)
     return out.reshape(b, t, h)
+
+
+def check_fused_experts(model, n_layers=3, rows=1):
+    """moe_block_tkg(x) vs moe_tkg(norm(x)) per layer (this rank's partial): max abs diff, |ref| max, cosine."""
+    torch.manual_seed(0)
+    res = []
+    for i, layer in enumerate(model.model.language_model.layers[:n_layers]):
+        dev, dt = layer.mlp.nk_gate_up.device, layer.mlp.nk_gate_up.dtype
+        x = (torch.randn(rows, model.config.text_config.hidden_size) * 2.0).to(dt).to(dev)
+        a = _moe_fused_local(layer.mlp, x).float().cpu()
+        b = _moe_local(layer.mlp, type(layer.post_attention_layernorm).forward(layer.post_attention_layernorm, x),
+                       use_nki=True).float().cpu()
+        res.append((i, (a - b).abs().max().item(), b.abs().max().item(),
+                    F.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()))
+    return res
 
 
 def check_nki_experts(model, n_layers=3, rows=1):

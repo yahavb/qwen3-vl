@@ -31,9 +31,10 @@ p.add_argument("--video-frames", type=int, default=8)
 p.add_argument("--max-new-tokens", type=int, default=256)
 p.add_argument("--compile", action="store_true", help="text decoder torch.compile(backend='neuron', fullgraph=True)")
 p.add_argument("--vision", choices=["eager", "compile"], default="eager")
-p.add_argument("--experts", choices=["ep", "tp_nki"], default="ep",
+p.add_argument("--experts", choices=["ep", "tp_nki", "tp_fused"], default="ep",
                help="with --compile: ep = loaded EP layout, static gather (decode) / dense (prefill); tp_nki = experts "
-                    "re-sharded on the intermediate dim after load, nkilib moe_tkg selective decode")
+                    "re-sharded on the intermediate dim after load, nkilib moe_tkg selective decode; tp_fused = tp_nki with "
+                    "the decode's post-attention norm + router + experts in one nkilib moe_block_tkg call")
 p.add_argument("--text-layers", type=int, default=0,
                help="load only the first N decoder layers (profiling: same per-layer graph, room for profiler buffers; "
                     "the answer is then meaningless)")
@@ -62,7 +63,7 @@ model = AutoModelForImageTextToText.from_pretrained(
     experts_implementation="neuron_static" if args.compile else "eager",
 ).eval()
 dev = model.device
-if args.compile and args.experts == "tp_nki":
+if args.compile and args.experts in ("tp_nki", "tp_fused"):
     t_rs = time.time()
     mem = lambda: {k: round(getattr(torch.neuron, k)() / 2**30, 2) for k in ("memory_allocated", "memory_reserved")
                    if hasattr(torch.neuron, k)}
@@ -75,6 +76,13 @@ if args.compile and args.experts == "tp_nki":
         for i, diff, scale, cos in qv.check_nki_experts(model):
             if rank0:
                 print(f"EXPERTS CHECK layer {i}: nki vs dense max_abs_diff={diff:.3e} (|dense| max {scale:.3e}) cosine={cos:.6f}")
+    if args.experts == "tp_fused":
+        qv.to_fused_experts(model)
+        with torch.inference_mode():
+            for i, diff, scale, cos in qv.check_fused_experts(model):
+                if rank0:
+                    print(f"FUSED CHECK layer {i}: moe_block_tkg vs norm+moe_tkg max_abs_diff={diff:.3e} "
+                          f"(|ref| max {scale:.3e}) cosine={cos:.6f}")
     if rank0:
         print(f"EXPERTS re-sharded EP -> TP on the intermediate dim in {time.time() - t_rs:.1f}s "
               f"(gate_up {tuple(model.model.language_model.layers[0].mlp.nk_gate_up.shape)})")
