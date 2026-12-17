@@ -94,8 +94,18 @@ def qkv_i_split():
         if group:
             qg = nq // ns
             segs = [(sid * qg * d, qg * d), (nq * d + sid * d, d), ((nq + nkv) * d + sid * d, d)]
+            # the in-kernel cache write is split K/V by core, not by head: the last core writes every head's K row and
+            # core 0 every head's V row (bench check, per head), so each also computes the other head's K or V block
+            for o in range(nkv):
+                if o == sid:
+                    continue
+                if sid == ns - 1:
+                    segs.append((nq * d + o * d, d))
+                if sid == 0:
+                    segs.append(((nq + nkv) * d + o * d, d))
         else:
             segs = [(sid * Ih, Ih)]
+        Ih = sum(n for _, n in segs)  # local columns computed on this core
         f, cd = cfg.array_tiling_factor, cfg.array_tiling_dim
         it = Ih // f if (Ih <= tkg.F_MAX * f and Ih % f == 0) else tkg.F_MAX
         traced.append((cfg.H, I, Ih, f, it, "group" if group else "half"))
