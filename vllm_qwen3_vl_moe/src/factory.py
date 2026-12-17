@@ -11,6 +11,7 @@ The RoPE is an interleaved M-RoPE; for text the three position ids are equal, so
 model has no SupportsMRoPE, so the runner gives it 1-D positions."""
 
 import copy
+import os
 
 import torch
 from transformers import PretrainedConfig
@@ -62,13 +63,49 @@ def _fused_expert_loaders(moe) -> None:
     set_weight_loader(moe.down_proj_weight, SafetensorsWeightLoader(transform=down))
 
 
+# opt-in: decode experts in moe_block_tkg's selective mode, each token reading only its top-k experts (not all E).
+# Selective mode indexes experts globally, so every expert must be local: no --enable-expert-parallel, and the kernel
+# needs the per-rank expert intermediate (768 / TP) to be a multiple of 128, i.e. TP 1 or 2 for this model.
+SELECTIVE_ENV = "QWEN3_VL_MOE_SELECTIVE_DECODE"
+
+
+def _selective_forward_decode(moe):
+    import nki.language as nl
+    import vllm_neuron.functional as NF
+    from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, RouterActFnType
+
+    def forward_decode(hidden_states, gamma):
+        output = NF.moe_block_tkg(
+            inp=hidden_states.unsqueeze(0), gamma=gamma.unsqueeze(0).to(torch.float32),
+            router_weights=moe.router_weight.T, expert_gate_up_weights=moe._gate_up_4d(),
+            expert_down_weights=moe.down_proj_weight, top_k=moe.num_experts_per_token, eps=moe.rms_norm_eps,
+            router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=moe.norm_topk_prob,
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE, hidden_act_fn=ActFnType.SiLU,
+            router_mm_dtype=nl.bfloat16, is_all_expert=False, skip_router_logits=True,
+        )
+        output = output.reshape(hidden_states.shape)
+        if moe.moe_group.world_size > 1:
+            output = moe.moe_group.all_reduce(output)
+        return output
+
+    return forward_decode
+
+
 class Qwen3VLMoeTextModel(_Qwen3MoeModel):
     """The Qwen3-MoE BF16 model, read from a Qwen3-VL-MoE checkpoint."""
 
     def __init__(self, config):
         super().__init__(config)
+        selective = os.environ.get(SELECTIVE_ENV, "0") == "1"
         for layer in self.model.layers:
             _fused_expert_loaders(layer.mlp)
+            if selective:
+                moe = layer.mlp
+                if moe.ep_degree != 1 or moe.intermediate_size_per_rank % 128:
+                    raise ValueError(f"{SELECTIVE_ENV}=1 needs every expert local (no --enable-expert-parallel) and a "
+                                     f"per-rank expert intermediate that is a multiple of 128 (got EP {moe.ep_degree}, "
+                                     f"{moe.intermediate_size_per_rank}): use TP 1 or 2")
+                moe.forward_decode = _selective_forward_decode(moe)
 
     def checkpoint_mappings(self) -> dict:
         out = {}

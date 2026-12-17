@@ -93,7 +93,7 @@ spec:
                 --host 127.0.0.1 --port 8000 --dtype bfloat16 \
                 --tensor-parallel-size "$TP_DEGREE" --enable-expert-parallel \
                 --max-model-len "$MAX_MODEL_LEN" --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
-                --max-num-seqs "$MAX_NUM_SEQS" --no-enable-prefix-caching --no-async-scheduling \
+                --max-num-seqs "$MAX_NUM_SEQS" --no-enable-prefix-caching \
                 ${PROFILE_ARGS:-} --additional-config "$ADDITIONAL_CONFIG" ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/vllm_server.log) 2>&1 &
               SERVER=$!
               for _ in $(seq 1 720); do  # up to 2h for compile
