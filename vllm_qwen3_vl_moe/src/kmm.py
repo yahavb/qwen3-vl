@@ -36,7 +36,13 @@ def install() -> None:
             file=sys.stderr,
             flush=True,
         )
-        return selective_expert_fused._selective_expert_moe_tkg(*args, **kwargs)
+        try:
+            return selective_expert_fused._selective_expert_moe_tkg(*args, **kwargs)
+        except BaseException:
+            import traceback
+
+            print("KMM selective loop trace failed:\n" + traceback.format_exc(), file=sys.stderr, flush=True)
+            raise
 
     traced._kmm = True
     traced.__wrapped__ = real
