@@ -22,10 +22,11 @@ from qwen3_moe_neuron.factory import _current_vllm_config
 from qwen3_moe_neuron.model import Qwen3MoeForCausalLM as _Qwen3MoeModel
 from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_loader
 
-from qwen3_vl_moe_text_neuron import attn_order, attn_qkv
+from qwen3_vl_moe_text_neuron import attn_order, attn_qkv, norm_dma
 
 attn_order.install()
 attn_qkv.install()
+norm_dma.install()
 
 SRC = "model.language_model."
 
