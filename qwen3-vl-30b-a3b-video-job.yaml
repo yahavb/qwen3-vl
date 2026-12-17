@@ -125,6 +125,8 @@ spec:
                   # *XAF: post-attention norm + router + batched experts in one nkilib moe_block_tkg call, fused attention
                   A24XAF) FLAGS="--compile --vision compile --experts tp_fused --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   V5XAF) FLAGS="--compile --vision compile --experts tp_fused --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
+                  A24XAB) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1" ;;
+                  V5XAB) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1" ;;
                   V5XAI) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   V5XAH) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1" ;;
                   A24XA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
@@ -152,6 +154,8 @@ spec:
                   BAI|BAIP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   # BAS*: BAI with the QKV work split across the 2 cores by output column (video/qkv_isplit.py)
                   BAS|BASP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1" ;;
+                  # BAB*: BAS with the attention core split across the 2 cores by KV head instead of by context
+                  BAB|BABP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki"; KENV="QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1" ;;
                   BD|BDP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
                 esac
@@ -187,7 +191,7 @@ spec:
                   T0_B=$(date +%s)
                   env $KENV python3 $BENCH 2>&1 | tee "/tmp/results/rung_$RUNG.txt" | grep -E "^BENCH|Error|NCC_" \
                     || echo "████ RUNG $RUNG FAILED ████"
-                  grep -E "^(KMM|ATTN HWDGE|ATTN QKV)" "/tmp/results/rung_$RUNG.txt" | sort | uniq -c || true
+                  grep -E "^(KMM|ATTN HWDGE|ATTN QKV|ATTN BATCH)" "/tmp/results/rung_$RUNG.txt" | sort | uniq -c || true
                   if [ -n "$BPROF" ]; then
                     # the runtime inspector captured nothing here: profile the bench graph's NEFF directly (single core,
                     # no collectives), the largest NEFF this rung wrote to its compile cache

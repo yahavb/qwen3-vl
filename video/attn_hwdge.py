@@ -94,10 +94,48 @@ def qkv_i_column_tiling():
         print(f"ATTN QKV ICOL traced: {len(seen)} config(s) (H, I, array factor, i_tile) {sorted(set(seen))}", flush=True)
 
 
+def batch_shard_enabled() -> bool:
+    return os.environ.get("QV_ATTN_BATCH_SHARD", "0") == "1"
+
+
+@contextlib.contextmanager
+def attention_batch_sharded():
+    """QV_ATTN_BATCH_SHARD=1: the attention core (attention_tkg) splits the 2 cores by (batch x kv head) instead of
+    by context. With GQA it folds kv_heads into the batch (B_folded = 2 at TP2), so each core takes one KV head and
+    its 8 query heads over the whole cache: no cross-core softmax merge. Upstream picks batch sharding only when
+    B*q*S fills the 128 partitions or the context is <= 256; at 1 token, 8 heads and 1024 context it splits the
+    context, and the per-layer profile shows a ~6 us GpSimd exchange between the cores plus waits."""
+    import importlib
+
+    utils = importlib.import_module("nkilib.core.attention.attention_tkg_utils")
+    core = importlib.import_module("nkilib.core.attention.attention_tkg")
+    block = importlib.import_module("nkilib.experimental.transformer.attention_block_tkg")
+    orig = utils.is_batch_sharded
+    calls = []
+
+    def patched(bs, q_head, s_active, curr_sprior, p_max, fuse_rope=False):
+        r = orig(bs, q_head, s_active, curr_sprior, p_max, fuse_rope) or (bs % 2 == 0 and not fuse_rope)
+        calls.append((bs, q_head, s_active, curr_sprior, r))
+        return r
+
+    mods = [m for m in (utils, core, block) if getattr(m, "is_batch_sharded", None) is orig]
+    for m in mods:
+        m.is_batch_sharded = patched
+    try:
+        yield
+    finally:
+        for m in mods:
+            m.is_batch_sharded = orig
+        print(f"ATTN BATCH SHARD traced: {len(calls)} decision(s) (bs, q_head, s_active, s_prior, sharded) "
+              f"{sorted(set(calls))}", flush=True)
+
+
 def maybe():
     import qkv_isplit  # QV_ATTN_QKV_ISPLIT=1: the QKV work split across the 2 cores by column
 
     stack = contextlib.ExitStack()
+    if batch_shard_enabled():
+        stack.enter_context(attention_batch_sharded())
     if qkv_isplit.enabled():
         stack.enter_context(qkv_isplit.qkv_i_split())
     if icol_enabled():
