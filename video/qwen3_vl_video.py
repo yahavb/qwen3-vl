@@ -294,6 +294,10 @@ def to_tp_experts(model):
         layer.mlp.nk_down = full_dn[:, :, s:s + rows].transpose(1, 2).contiguous()  # [E, r, H]
         del full_dn
         del ex.gate_up_proj, ex.down_proj  # free the EP copies
+        w = layer.mlp.gate.weight.detach()
+        w = w.to_local() if hasattr(w, "to_local") else w
+        layer.mlp.nk_router_w = w.t().contiguous()  # [H, E], for QV_MOE_NKI_ROUTER
+        layer.mlp.nk_top_k = int(model.config.text_config.num_experts_per_tok)
         layer.mlp.forward = _tp_moe_forward.__get__(layer.mlp)
     del gu, dn
     torch.neuron.synchronize()
@@ -320,6 +324,48 @@ def _moe_tkg_selective(hidden, gate_up, down, affinities, index):
             patches.enter_context(kmm.column_tiled_gate_up())
         return moe_tkg(hidden, gate_up, down, affinities, index, is_all_expert=False, activation_fn=ActFnType.SiLU,
                        expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
+
+
+def _moe_router_selective(hidden, router_t, gate_up, down, top_k):
+    """QV_MOE_NKI_ROUTER=1: nkilib router_topk (logits, softmax, top-k, renormalize, scatter) then the experts
+    kernel, one call. The router's affinities and expert ids stay on device (shared HBM) between the two; in torch
+    the gate linear + softmax + topk + renorm + scatter to dense affinities were ~18.7 us a layer (ablation)."""
+    import contextlib
+
+    import kmm
+    import nki.language as nl
+    from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
+    from nkilib.core.router_topk.router_topk import XSBLayout_tp2013__1, router_topk
+    from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, RouterActFnType
+
+    T, E = hidden.shape[0], router_t.shape[1]
+    aff = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.shared_hbm, name="qv_router_aff")
+    idx = nl.ndarray((T, top_k), dtype=nl.uint32, buffer=nl.shared_hbm, name="qv_router_idx")
+    router_topk(x=hidden, w=router_t, w_bias=None, router_logits=None, expert_affinities=aff, expert_index=idx,
+                act_fn=RouterActFnType.SOFTMAX, k=top_k, x_hbm_layout=1, x_sb_layout=XSBLayout_tp2013__1,
+                router_pre_norm=True, norm_topk_prob=True, use_column_tiling=True, skip_store_router_logits=True)
+    with contextlib.ExitStack() as patches:
+        if kmm.fused_enabled():
+            patches.enter_context(kmm.fused_gate_up())
+        if kmm.enabled():
+            patches.enter_context(kmm.column_tiled_gate_up())
+        return moe_tkg(hidden, gate_up, down, aff, idx, is_all_expert=False, activation_fn=ActFnType.SiLU,
+                       expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
+
+
+def _router_kernel(top_k):
+    key = ("router", top_k)
+    if key not in _NKI:
+        import functools
+        import os
+
+        import nki
+        from torch_neuronx.nki_hop import wrap_nki
+
+        fn = functools.partial(_moe_router_selective, top_k=top_k)
+        functools.update_wrapper(fn, _moe_router_selective)
+        _NKI[key] = wrap_nki(nki.jit(fn))[int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
+    return _NKI[key]
 
 
 _NKI = {}
@@ -406,6 +452,9 @@ def to_fused_experts(model):
 
 def _moe_local(self, x, use_nki):
     """This rank's TP partial of the MoE block on x [T, H] (before the all-reduce)."""
+    if use_nki and _os.environ.get("QV_MOE_NKI_ROUTER", "0") == "1":
+        out = _router_kernel(self.nk_top_k)(x, self.nk_router_w, self.nk_gate_up, self.nk_down)
+        return (out[0] if isinstance(out, (tuple, list)) else out).to(x.dtype)
     _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
     n_exp = self.nk_gate_up.shape[0]
     aff = torch.zeros(x.shape[0], n_exp, dtype=torch.float32, device=x.device).scatter(1, index, weights.float())
