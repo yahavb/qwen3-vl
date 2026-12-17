@@ -120,14 +120,19 @@ def noswap_down_accumulate(act, down_w, acc, dims, sbm):
     moving, 512 H columns per matmul, so H_per_shard / 512 matmuls an expert instead of H_per_shard / 128. All K experts
     accumulate into the same [1, H_per_shard] PSUM (acc), so the per-expert scale-and-add on [H0, H1_shard] goes too.
     The weight rows are contiguous along H: one hardware-DGE load (the expert index is only known at run time)."""
-    I = act.shape[0]
+    # video branch: act is a list of (tile [rows, 1], first I row) for I > 128 (the activation's 128-row I tiles);
+    # each tile's matmuls accumulate into the same PSUM as the other tiles and the other experts
+    tiles = act if isinstance(act, list) else [(act, 0)]
     Hs, n = dims.H_per_shard, dims._psum_fmax
     off = dims.H1_offset * dims.H0
-    w_sb = sbm.alloc_stack((I, Hs), dtype=down_w.dtype, name="fdn_w", buffer=nl.sbuf)
-    nisa.dma_copy(dst=w_sb, src=down_w.slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
-    for c in range(len(acc)):
-        size = min(n, Hs - c * n)
-        nisa.nc_matmul(acc[c][0:1, 0:size], act, w_sb.slice(dim=1, start=c * n, end=c * n + size))
+    for ti, (a_t, i_start) in enumerate(tiles):
+        rows = a_t.shape[0]
+        w_sb = sbm.alloc_stack((rows, Hs), dtype=down_w.dtype, name=f"fdn_w{ti}", buffer=nl.sbuf)
+        nisa.dma_copy(dst=w_sb, src=down_w.slice(dim=0, start=i_start, end=i_start + rows).slice(dim=1, start=off, end=off + Hs),
+                      dge_mode=nisa.dge_mode.hwdge)
+        for c in range(len(acc)):
+            size = min(n, Hs - c * n)
+            nisa.nc_matmul(acc[c][0:1, 0:size], a_t, w_sb.slice(dim=1, start=c * n, end=c * n + size))
 
 
 def noswap_down_store(acc, out_view, dims, sbm):

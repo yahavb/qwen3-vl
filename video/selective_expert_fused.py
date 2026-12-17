@@ -372,21 +372,30 @@ def _selective_expert_moe_tkg(
                 )
                 if noswap_down:
                     # the swap path writes silu(gate) * up as bf16: apply this expert's routing weight in place
-                    act_v = gate_up_output.slice(dim=0, start=0, end=dims.I).select(dim=1, index=0).slice(
-                        dim=1, start=expert_k_idx, end=expert_k_idx + 1
-                    )
-                    nisa.tensor_scalar(
-                        dst=act_v,
-                        data=act_v,
-                        op0=nl.multiply,
-                        operand0=expert_affinity_view.slice(dim=0, start=0, end=dims.I),
-                    )
+                    # (video branch: per 128-row I tile, I = 384 a rank at TP2)
+                    for i_t in range(div_ceil(dims.I, dims.I0)):
+                        rows = min(dims.I0, dims.I - i_t * dims.I0)
+                        act_v = gate_up_output.slice(dim=0, start=0, end=rows).select(dim=1, index=i_t).slice(
+                            dim=1, start=expert_k_idx, end=expert_k_idx + 1
+                        )
+                        nisa.tensor_scalar(
+                            dst=act_v,
+                            data=act_v,
+                            op0=nl.multiply,
+                            operand0=expert_affinity_view.slice(dim=0, start=0, end=rows),
+                        )
 
             if noswap_down:
                 noswap_down_accumulate(
-                    act=gate_up_output.slice(dim=0, start=0, end=dims.I)
-                    .select(dim=1, index=0)
-                    .slice(dim=1, start=expert_k_idx, end=expert_k_idx + 1),
+                    act=[
+                        (
+                            gate_up_output.slice(dim=0, start=0, end=min(dims.I0, dims.I - i_t * dims.I0))
+                            .select(dim=1, index=i_t)
+                            .slice(dim=1, start=expert_k_idx, end=expert_k_idx + 1),
+                            i_t * dims.I0,
+                        )
+                        for i_t in range(div_ceil(dims.I, dims.I0))
+                    ],
                     down_w=params.down_proj_weights_tensor,
                     acc=down_acc,
                     dims=dims,
