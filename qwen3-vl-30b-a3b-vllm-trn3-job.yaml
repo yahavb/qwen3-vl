@@ -1,0 +1,169 @@
+# Qwen3-VL-30B-A3B-Instruct on vLLM (vllm-neuron), TEXT ONLY, trn3.
+# The language model is Qwen3-30B-A3B's, so this repo's vllm_qwen3_vl_moe package registers
+# Qwen3VLMoeForConditionalGeneration as a text model on vllm-neuron's Qwen3-MoE contrib model (from upstream
+# vllm-project/vllm-neuron main), reading text_config, the model.language_model keys and the fused expert tensors.
+# The container's vllm-neuron (0.32.0.1.3.0) stays as shipped; only the two packages are installed.
+# Layout: the Qwen3-MoE contrib's validated one, TP16 EP16 at LNC2 on four devices (l-lnc2).
+# Flow: matmul health check -> clone this repo + vllm-neuron -> install -> download weights (node cache)
+# -> vllm serve on 127.0.0.1 -> text client -> GSM8K -> stop.
+#
+# Launch:
+#   kubectl delete job qwen3-vl-30b-a3b-vllm-trn3 --ignore-not-found
+#   kubectl apply -f qwen3-vl-30b-a3b-vllm-trn3-job.yaml
+#   kubectl logs -f job/qwen3-vl-30b-a3b-vllm-trn3 > /tmp/qwen3-vl-30b-a3b-vllm-trn3
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-vl-30b-a3b-vllm-trn3
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: qwen3-vl-30b-a3b-vllm-trn3
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+      resourceClaims:
+        - name: neuron
+          resourceClaimTemplateName: l-lnc2
+      initContainers:
+        - name: neuron-healthcheck
+          image: public.ecr.aws/neuron/neuron-observer:0.2.0
+          command: ["sh", "-c"]
+          args:
+            - |
+              ls /dev/neuron*
+              neuron-observer health-check --test matmul
+          env:
+            - name: NEURON_RT_ALLOW_LEGACY_NEFF
+              value: "1"
+          resources:
+            claims:
+              - name: neuron
+      containers:
+        - name: vllm
+          image: public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              set -euo pipefail
+              JOB_T0=$(date +%s); export STEP_TIMES=/tmp/step_times.tsv; : > "$STEP_TIMES"
+              t_mark() {
+                local now; now=$(date +%s)
+                [ -n "${T_NAME:-}" ] && printf '%s\t%s\n' "$((now - T_START))" "$T_NAME" >> "$STEP_TIMES"
+                T_NAME="$1"; T_START=$now
+              }
+              t_mark "git clone"
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              GIT_SHA=$(git rev-parse HEAD)
+              echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $GIT_SHA — $(git log -1 --pretty=%s)"
+
+              t_mark "install contrib Qwen3-MoE + this repo's Qwen3-VL-MoE text package"
+              git clone -q -b "$VLLM_NEURON_BRANCH" "$VLLM_NEURON_REPO" /tmp/vllm-neuron
+              [ -n "${VLLM_NEURON_REF:-}" ] && git -C /tmp/vllm-neuron checkout -q "$VLLM_NEURON_REF"
+              echo "PROVENANCE vllm-neuron (contrib source): $VLLM_NEURON_REPO $(git -C /tmp/vllm-neuron rev-parse HEAD) — $(git -C /tmp/vllm-neuron log -1 --pretty=%s)"
+              python3 -m pip install -q --no-deps -e /tmp/vllm-neuron/contrib/models/qwen3_moe 2>&1 | tail -2
+              python3 -m pip install -q --no-deps -e vllm_qwen3_vl_moe 2>&1 | tail -2
+              python3 -m pip freeze 2>/dev/null | grep -iE "^(vllm|vllm.neuron|torch|libtorch-neuronx-lite|neuronx-cc|nki|transformers)==|contrib|qwen3" | sed 's/^/PROVENANCE: /' || true
+              python3 -c 'from vllm import ModelRegistry; import qwen3_vl_moe_text_neuron.plugin as p; p.register(); import qwen3_vl_moe_text_neuron.factory as f; print("PROVENANCE plugin:", f.__file__)'
+
+              t_mark "model download"
+              mkdir -p "$HF_HOME" "$VLLM_CACHE_ROOT" "$NKI_COMPILE_CACHE_URL"
+              for d in nki-trace-cache-uid0 nki-intermediate-cache; do
+                mkdir -p "/cache/vllm/var_tmp/$d" && rm -rf "/var/tmp/$d" && ln -s "/cache/vllm/var_tmp/$d" "/var/tmp/$d"
+              done
+              MODEL_DIR=$(python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID', revision='$MODEL_REV'))")
+              echo "MODEL_DIR=$MODEL_DIR"
+
+              t_mark "vllm serve: load + compile + warmup"
+              echo "════════ VLLM SERVE (TP=$TP_DEGREE, EP, text only) ════════"
+              vllm serve "$MODEL_DIR" --served-model-name "$SERVED_NAME" \
+                --host 127.0.0.1 --port 8000 --dtype bfloat16 \
+                --tensor-parallel-size "$TP_DEGREE" --enable-expert-parallel \
+                --max-model-len "$MAX_MODEL_LEN" --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
+                --max-num-seqs "$MAX_NUM_SEQS" --no-enable-prefix-caching --no-async-scheduling \
+                --additional-config "$ADDITIONAL_CONFIG" ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/vllm_server.log) 2>&1 &
+              SERVER=$!
+              for _ in $(seq 1 720); do  # up to 2h for compile
+                curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1 && break
+                kill -0 "$SERVER" 2>/dev/null || { sleep 5; echo "SERVER EXITED — first traceback / errors:"; grep -n -m1 -A60 "Traceback" /tmp/vllm_server.log || true; grep -nE "ERROR|Error|error:" /tmp/vllm_server.log | head -40 || true; exit 1; }
+                sleep 10
+              done
+              curl -sf http://127.0.0.1:8000/health >/dev/null || { echo "SERVER NOT READY"; grep -nE "ERROR|Error|error:" /tmp/vllm_server.log | head -60; exit 1; }
+              echo "server ready"
+
+              t_mark "client: text (known answers, greedy repeat)"
+              echo "════════ TEXT CLIENT ════════"
+              python3 scripts/sglang_text_client.py --url http://127.0.0.1:8000 --model "$SERVED_NAME" \
+                --max-tokens 256 --runs "$CLIENT_RUNS" --label vllm --dump /tmp/answers_vllm.json || echo "CLIENT FAILED"
+              if [ "${RUN_GSM8K:-0}" = "1" ]; then
+                t_mark "GSM8K ($GSM8K_N questions, few-shot, /v1/completions)"
+                echo "════════ GSM8K ════════"
+                python3 scripts/gsm8k_openai.py --url http://127.0.0.1:8000 --model "$SERVED_NAME" \
+                  --num-questions "$GSM8K_N" --label vllm || echo "GSM8K FAILED"
+              fi
+              [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
+
+              t_mark ""
+              kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true
+              echo "════════ SERVER LOG (errors / tail) ════════"
+              grep -iE "error|traceback|exception" /tmp/vllm_server.log | head -20 || true
+              tail -20 /tmp/vllm_server.log
+              echo "════════ E2E TIMING ════════"
+              python3 scripts/print_step_times.py "$STEP_TIMES" "$(( $(date +%s) - JOB_T0 ))"
+              echo "════════ RUN DONE ($GIT_SHA) ════════"
+          resources:
+            claims:
+              - name: neuron
+            requests: {cpu: 44, memory: 300Gi, ephemeral-storage: 40Gi}
+            limits: {cpu: 88, memory: 600Gi, ephemeral-storage: 80Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache}
+            - {name: dshm, mountPath: /dev/shm}
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: NEURON_SKIP_EFA_AFFINITY, value: "1"}
+            - {name: NEURON_LOGICAL_NC_CONFIG, value: "2"}
+            - {name: VLLM_NEURON_BACKEND, value: "neuron_native"}
+            - {name: TORCH_DEVICE_BACKEND_AUTOLOAD, value: "0"}
+            - {name: NEURON_RT_LOG_LEVEL, value: "ERROR"}
+            # the contrib README's timeouts for a first, compiling start
+            - {name: VLLM_ENGINE_READY_TIMEOUT_S, value: "7200"}
+            - {name: NEURON_LIBTORCH_COMPILATION_TIMEOUT, value: "3600"}
+            - {name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS, value: "3600"}
+            # weights and compile caches on the node's disk: a rerun on the same node skips download and compile
+            - {name: HF_HOME, value: "/cache/hf"}
+            - {name: VLLM_CACHE_ROOT, value: "/cache/vllm/cache"}
+            - {name: NKI_COMPILE_CACHE_URL, value: "/cache/vllm/nki"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "main"}
+            - {name: VLLM_NEURON_REPO, value: "https://github.com/vllm-project/vllm-neuron.git"}
+            - {name: VLLM_NEURON_BRANCH, value: "main"}
+            - {name: VLLM_NEURON_REF, value: ""}
+            - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
+            - {name: MODEL_REV, value: "9c4b90e1e4ba969fd3b5378b57d966d725f1b86c"}
+            - {name: SERVED_NAME, value: "Qwen3-VL-30B-A3B"}
+            - {name: TP_DEGREE, value: "16"}
+            - {name: MAX_MODEL_LEN, value: "2048"}
+            - {name: MAX_NUM_BATCHED_TOKENS, value: "2048"}
+            # one request at a time, as the SGLang job
+            - {name: MAX_NUM_SEQS, value: "1"}
+            - name: ADDITIONAL_CONFIG
+              value: '{"logical_nc_config": 2, "neuron_config": {"num_batched_tokens_buckets": [2048], "num_seqs_buckets": [1]}}'
+            - {name: EXTRA_SERVER_ARGS, value: ""}
+            - {name: CLIENT_RUNS, value: "4"}
+            - {name: RUN_GSM8K, value: "1"}
+            - {name: GSM8K_N, value: "100"}
+            - {name: KEEP_ALIVE_S, value: "0"}
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
