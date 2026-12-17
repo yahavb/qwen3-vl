@@ -57,6 +57,7 @@ spec:
                   echo "BENCH PROFILE dir $PD neff $NEFF"
                   cp "$NEFF" "$PD/bench.neff"
                   ( cd "$PD" && timeout 1200 neuron-explorer capture -n bench.neff -s bench.ntff --profile-nth-exec=2 > capture.log 2>&1 ) || true
+                  NT=$(ls "$PD"/*.ntff 2>/dev/null | head -1); [ -n "$NT" ] && [ "$NT" != "$PD/bench.ntff" ] && mv "$NT" "$PD/bench.ntff"
                   echo "BENCH PROFILE ntff $(stat -c %s "$PD/bench.ntff" 2>/dev/null || echo none) B"; tail -5 "$PD/capture.log" | sed 's/^/BENCH CAPTURE /' 
                   mkdir -p "$PD/sess" && ln -sf "$PD/bench.neff" "$PD/sess/bench.neff" && ln -sf "$PD/bench.ntff" "$PD/sess/bench.ntff"
                   timeout 1800 neuron-explorer view -d "$PD/sess" --output-format parquet --output-file "$PD/pq" > "$PD/view.log" 2>&1 &
@@ -86,7 +87,7 @@ spec:
             - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
             - {name: BRANCH, value: "exp-gateup-bench"}
             - {name: BENCH_ARGS, value: "--layers 48 --iters 50 --inter 48"}
-            - {name: VARIANTS, value: "pre=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP,QWEN3_VL_MOE_PREFETCH_EXPERTS fusedP=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP"}
+            - {name: VARIANTS, value: "batchP=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP,QWEN3_VL_MOE_BATCHED_EXPERTS pre=QWEN3_VL_MOE_FUSED_GATE_UP,QWEN3_VL_MOE_DOWN_NOSWAP,QWEN3_VL_MOE_PREFETCH_EXPERTS"}
             - {name: KEEP_ALIVE_S, value: "1800"}
       volumes:
         - name: node-cache

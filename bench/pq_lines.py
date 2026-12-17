@@ -6,7 +6,7 @@ import duckdb
 c = duckdb.connect()
 R = sys.argv[1]
 I = f"'{R}/Instruction*.parquet'"
-D = f"'{R}/DmaPacket_*.parquet'"
+D = f"'{R}/DmaPacket.parquet'"
 e = c.execute(f"select execution_start_ts, execution_end_ts from '{R}/ExecutionInfo.parquet' order by row_count desc limit 1").fetchone()
 ms = (e[1] - e[0]) / 1e6
 print(f"BENCH PROF exec {ms:.3f} ms")
