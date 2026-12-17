@@ -312,7 +312,7 @@ spec:
             - {name: MODEL_REV, value: "9c4b90e1e4ba969fd3b5378b57d966d725f1b86c"}
             - {name: TRANSFORMERS_VERSION, value: "5.27.1"}
             - {name: TP_DEGREE, value: "2"}
-            - {name: RUNGS, value: "V3 V4 V5"}
+            - {name: RUNGS, value: "V5XAGD"}
             - {name: VIDEO, value: "media/cat_sunglasses.mp4"}
             - {name: VIDEO_FRAMES, value: "8"}
             - {name: MAX_NEW_TOKENS, value: "256"}
