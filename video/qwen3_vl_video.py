@@ -529,7 +529,13 @@ def _moe_local(self, x, use_nki):
     if use_nki and _os.environ.get("QV_MOE_NKI_ROUTER", "0") == "1":
         out = _router_kernel(self.nk_top_k)(x, self.nk_router_w, self.nk_gate_up, self.nk_down)
         return (out[0] if isinstance(out, (tuple, list)) else out).to(x.dtype)
-    _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
+    if use_nki and _os.environ.get("QV_ROUTER_FAST", "0") == "1":
+        # = softmax over all experts, top-k, renormalize (softmax is monotonic; the renorm cancels its denominator):
+        # top-k of the logits, then a softmax over those k
+        top = F.linear(x, self.gate.weight).float().topk(self.nk_top_k, dim=-1)
+        weights, index = top.values.softmax(dim=-1).to(x.dtype), top.indices  # bf16 as the stock router returns
+    else:
+        _, weights, index = self.gate(x)  # [T, K] (renormalized, logits dtype), [T, K] global expert ids
     n_exp = self.nk_gate_up.shape[0]
     aff = torch.zeros(x.shape[0], n_exp, dtype=torch.float32, device=x.device).scatter(1, index, weights.float())
     if use_nki and _os.environ.get("QV_ABLATE", "") == "no_kernel":  # timing: router + affinities kept, kernel skipped
