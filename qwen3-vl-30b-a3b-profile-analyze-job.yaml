@@ -25,6 +25,24 @@ spec:
               mkdir -p /tmp/prof && cp "/cache/profile/$PROFILE_TAR" /tmp/p.tar && tar -xf /tmp/p.tar -C /tmp/prof
               SUMMARY_TEXT=1 bash scripts/profile_programs.sh /tmp/prof 2>&1 | grep -E "PROFILE|percent|total_time|matmul_instruction_count|_bytes" || true
               NTFF=$(find /tmp/prof -name '*.ntff' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
+              neuron-explorer view --help 2>&1 | grep -iE -- "-n,|--neff|-s,|--session" | head -6 | sed 's/^/PQ help: /'
+              # a session ntff that ran several graphs needs all of them: pass every non-barrier NEFF at once
+              if [ -n "${PQ_ALL:-}" ] && [ -n "$NTFF" ]; then
+                NARGS=""; for f in $(find /tmp/prof -name '*.neff' ! -name 'barrier*'); do NARGS="$NARGS -n $f"; done
+                echo "PQ all-neffs try: $NARGS"
+                timeout 2400 neuron-explorer view $NARGS -s "$NTFF" --output-format parquet --output-file /tmp/pq_all \
+                  --ignore-instruction-hierarchy --ignore-event-trace > /tmp/pq_all.log 2>&1 &
+                PQ=$!
+                for k in $(seq 1 450); do
+                  sleep 5
+                  grep -qE "NEFF/NTFF mismatch|exited with an error" /tmp/pq_all.log && break
+                  [ -f /tmp/pq_all/Instruction.parquet ] && python3 -c "import pyarrow.parquet as p; assert p.read_table('/tmp/pq_all/Instruction.parquet').num_rows > 0" 2>/dev/null && break
+                  kill -0 $PQ 2>/dev/null || break
+                done
+                sleep 20; kill $PQ 2>/dev/null || true
+                grep -E "error" /tmp/pq_all.log | head -3
+                python3 scripts/pq_wall.py /tmp/pq_all || true
+              fi
               # a session ntff can hold several graphs: try each non-barrier NEFF (largest first, PQ_NEFFS of them)
               # and attribute every one the ntff accepts; a mismatch fails at load in seconds
               i=0
