@@ -151,6 +151,8 @@ spec:
                   P5) FLAGS="--compile --vision compile" ;;
                   # B*: single-core moe_tkg benchmark (video/bench_moe_tkg.py), no model; BKP / BDP under the device profile
                   BK|BKP) FLAGS="" ;;
+                  # BKB*: BK at the model's experts setting (non-swap down + batched experts)
+                  BKB|BKBP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
                   # BA*: single-core decode attention bench (scripts/bench_attn_tkg.py): the model's torch math / nkilib attention_block_tkg
                   BAT|BATP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path torch" ;;
                   BAN|BANP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki" ;;
