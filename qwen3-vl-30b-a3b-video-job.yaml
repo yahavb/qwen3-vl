@@ -129,6 +129,7 @@ spec:
                   V5XAB) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1" ;;
                   A24XAG) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1" ;;
                   A24XAGD) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_BX_DIRECT_STORE=1" ;;
+                  A24XAGL) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_BX_DIRECT_STORE=1 QV_BX_LANES=1" ;;
                   A24XAGE) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1"; ABL=no_experts ;;
                   A24XAGK) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1"; ABL=no_kernel ;;
                   A24XAGA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1"; ABL=no_attn_kernel ;;
@@ -136,6 +137,7 @@ spec:
                   A24XAT) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_ATTN_ACT_TRIM=1" ;;
                   V5XAG) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1" ;;
                   V5XAGD) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_BX_DIRECT_STORE=1" ;;
+                  V5XAGL) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_BX_DIRECT_STORE=1 QV_BX_LANES=1" ;;
                   V5XAR) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_MOE_NKI_ROUTER=1" ;;
                   V5XAT) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1 QV_ATTN_BATCH_SHARD=1 QV_ATTN_QKV_ISPLIT_GROUP=1 QV_ATTN_ACT_TRIM=1" ;;
                   V5XAI) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
@@ -160,6 +162,8 @@ spec:
                   BKB|BKBP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;
                   # BKD*: BKB with the down row stored straight to HBM (no transposes out and back)
                   BKD|BKDP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_DIRECT_STORE=1" ;;
+                  # BKL*: BKD with each group's exchange/silu/multiplies on 128 lanes
+                  BKL|BKLP) FLAGS=""; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_BX_DIRECT_STORE=1 QV_BX_LANES=1" ;;
                   # BA*: single-core decode attention bench (scripts/bench_attn_tkg.py): the model's torch math / nkilib attention_block_tkg
                   BAT|BATP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path torch" ;;
                   BAN|BANP) FLAGS=""; BENCH="scripts/bench_attn_tkg.py --path nki" ;;

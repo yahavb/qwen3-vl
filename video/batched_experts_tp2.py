@@ -127,6 +127,18 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
             if n_buf == 1 and k0 + G < K:
                 load(k0 + G)
         return
+    lanes = _os.environ.get("QV_BX_LANES", "0") == "1" and not pack and I % P0 == 0
+    aff128 = None
+    if lanes:
+        # the routing weights on every lane: ones [1, 128] stationary x affinity row [1, K] -> [128, K]
+        ones_r = sbm.alloc_stack((1, P0), dtype=nl.float32, name="bx_ones_r", buffer=nl.sbuf)
+        nisa.memset(ones_r, value=1.0)
+        aff_row = affinity.ap(pattern=[[K, 1], [1, K]], offset=0)
+        aff_ps = psum((P0, K), div_ceil(G * W, n), "bx_aff_ps")
+        nisa.nc_matmul(aff_ps[0:P0, 0:K], ones_r[0:1, 0:P0], aff_row)
+        aff128 = sbm.alloc_stack((P0, K), dtype=nl.float32, name="bx_aff128", buffer=nl.sbuf)
+        nisa.tensor_copy(dst=aff128, src=aff_ps[0:P0, 0:K])
+        print(f"KMM batched experts lanes: gate/up row on 128 lanes before the exchange and activation", flush=True)
     for k0 in range(0, K, G):
         g = min(G, K - k0)
         compute_only = _os.environ.get("QV_BX_COMPUTE_ONLY", "0") == "1"  # timing: only group 0 is loaded
@@ -184,32 +196,61 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
                 for q in range(1, min(QD, H1s) if pack else 1):
                     nisa.tensor_tensor(dst=gu[0:1, lo:hi], data1=gu[0:1, lo:hi],
                                        data2=gu_ps[b][nl.ds(QW * q, 1), 0:hi - lo], op=nl.add)
-        if dims.num_shards > 1:
-            recv = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_recv{k0}", buffer=nl.sbuf, align=4)
-            nisa.sendrecv(src=gu, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id),
-                          pipe_id=0)
-            nisa.tensor_tensor(dst=gu, data1=gu, data2=recv, op=nl.add)
+        if lanes:
+            # QV_BX_LANES: the gate/up row [1, g * 2I] onto 128 lanes first (one PE transpose per 128 columns: column j
+            # of [128, g * 2I / 128] = row columns [128 j, 128 j + 128)), then the core exchange, silu, multiplies on
+            # [128, g, 2, nI]: the result is already the down's stationary layout [I rows, g * nI]. On one lane these
+            # were ~6.5 us a group (2304-wide add 2.1, silu 1.2, two multiplies 1.1 each; experts bench profile).
+            nP = g * W // P0
+            tg = psum((P0, nP), len(gu_ps), f"bx_tg{k0}")
+            for j in range(nP):
+                nisa.nc_transpose(dst=tg[0:P0, j:j + 1], data=gu[0:1, j * P0:(j + 1) * P0])
+            gl = sbm.alloc_stack((P0, nP), dtype=nl.float32, name=f"bx_gl{k0}", buffer=nl.sbuf)
+            nisa.tensor_copy(dst=gl, src=tg)
+            if dims.num_shards > 1:
+                recv = sbm.alloc_stack((P0, nP), dtype=nl.float32, name=f"bx_recvl{k0}", buffer=nl.sbuf)
+                nisa.sendrecv(src=gl, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id),
+                              pipe_id=0)
+                nisa.tensor_tensor(dst=gl, data1=gl, data2=recv, op=nl.add)
+            g4 = gl.reshape_dim(dim=1, shape=(g, 2, nI))
+            gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [128, g, nI]
+            _clamp_lower_upper_limit(gate_v, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+            nisa.activation(dst=gate_v, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_v, scale=1.0)
+            _clamp_lower_upper_limit(up_v, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+            actl = sbm.alloc_stack((P0, g * nI), dtype=nl.float32, name=f"bx_actl{k0}", buffer=nl.sbuf)
+            actl3 = actl.reshape_dim(dim=1, shape=(g, nI))
+            nisa.tensor_tensor(dst=actl3, data1=gate_v, data2=up_v, op=nl.multiply)
+            aff_l = aff128.ap(pattern=[[K, P0], [1, g], [0, nI]], offset=k0)  # experts k0.., broadcast over I tiles
+            nisa.tensor_tensor(dst=actl3, data1=actl3, data2=aff_l, op=nl.multiply)
+            act_t = sbm.alloc_stack((P0, g * nI), dtype=down_all.dtype, name=f"bx_act_t{k0}", buffer=nl.sbuf)
+            nisa.tensor_copy(dst=act_t, src=actl)
+        else:
+            if dims.num_shards > 1:
+                recv = sbm.alloc_stack((1, g * W), dtype=nl.float32, name=f"bx_recv{k0}", buffer=nl.sbuf, align=4)
+                nisa.sendrecv(src=gu, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id),
+                              pipe_id=0)
+                nisa.tensor_tensor(dst=gu, data1=gu, data2=recv, op=nl.add)
 
-        g4 = gu.reshape_dim(dim=1, shape=(g, 2, I))
-        gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [1, g, I]
-        _clamp_lower_upper_limit(gate_v, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
-        nisa.activation(dst=gate_v, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_v, scale=1.0)
-        _clamp_lower_upper_limit(up_v, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
-        act = sbm.alloc_stack((1, g * I), dtype=nl.float32, name=f"bx_act{k0}", buffer=nl.sbuf, align=4)
-        act3 = act.reshape_dim(dim=1, shape=(g, I))
-        nisa.tensor_tensor(dst=act3, data1=gate_v, data2=up_v, op=nl.multiply)
-        aff_b = affinity.ap(pattern=[[K, 1], [1, g], [0, I]], offset=k0)  # row 0, experts k0.., broadcast over I
-        nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
+            g4 = gu.reshape_dim(dim=1, shape=(g, 2, I))
+            gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [1, g, I]
+            _clamp_lower_upper_limit(gate_v, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+            nisa.activation(dst=gate_v, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_v, scale=1.0)
+            _clamp_lower_upper_limit(up_v, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+            act = sbm.alloc_stack((1, g * I), dtype=nl.float32, name=f"bx_act{k0}", buffer=nl.sbuf, align=4)
+            act3 = act.reshape_dim(dim=1, shape=(g, I))
+            nisa.tensor_tensor(dst=act3, data1=gate_v, data2=up_v, op=nl.multiply)
+            aff_b = affinity.ap(pattern=[[K, 1], [1, g], [0, I]], offset=k0)  # row 0, experts k0.., broadcast over I
+            nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
 
-        # [1, 128] pieces of each expert's activation -> columns of one [128, g * nI] PSUM tile, one cast to bf16
-        tp = psum((P0, g * nI), len(gu_ps), f"bx_tp{k0}")
-        for e in range(g):
-            for t in range(nI):
-                rows = min(P0, I - t * P0)
-                j = e * nI + t
-                nisa.nc_transpose(dst=tp[0:rows, j:j + 1], data=act[0:1, e * I + t * P0:e * I + t * P0 + rows])
-        act_t = sbm.alloc_stack((P0, g * nI), dtype=down_all.dtype, name=f"bx_act_t{k0}", buffer=nl.sbuf)
-        nisa.tensor_copy(dst=act_t, src=tp)
+            # [1, 128] pieces of each expert's activation -> columns of one [128, g * nI] PSUM tile, one cast to bf16
+            tp = psum((P0, g * nI), len(gu_ps), f"bx_tp{k0}")
+            for e in range(g):
+                for t in range(nI):
+                    rows = min(P0, I - t * P0)
+                    j = e * nI + t
+                    nisa.nc_transpose(dst=tp[0:rows, j:j + 1], data=act[0:1, e * I + t * P0:e * I + t * P0 + rows])
+            act_t = sbm.alloc_stack((P0, g * nI), dtype=down_all.dtype, name=f"bx_act_t{k0}", buffer=nl.sbuf)
+            nisa.tensor_copy(dst=act_t, src=tp)
 
         if pack:
             # down: each (expert, I tile) contraction piece in quadrant (piece number % 4) of acc's PSUM rows
