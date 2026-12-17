@@ -84,7 +84,7 @@ def _selective_forward_decode(moe):
     def forward_decode(hidden_states, gamma):
         output = NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0), gamma=gamma.unsqueeze(0).to(torch.float32),
-            router_weights=moe.router_weight.T, expert_gate_up_weights=moe._gate_up_4d(),
+            router_weights=moe.router_weight_t, expert_gate_up_weights=moe._gate_up_4d(),
             expert_down_weights=moe.down_proj_weight, top_k=moe.num_experts_per_token, eps=moe.rms_norm_eps,
             router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=moe.norm_topk_prob,
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE, hidden_act_fn=ActFnType.SiLU,
@@ -115,6 +115,13 @@ class Qwen3VLMoeTextModel(_Qwen3MoeModel):
                     raise ValueError(f"{SELECTIVE_ENV}=1 needs every expert local (no --enable-expert-parallel) and a "
                                      f"per-rank expert intermediate that is a multiple of 128 (got EP {moe.ep_degree}, "
                                      f"{moe.intermediate_size_per_rank})")
+                # the kernel takes the router as [H, E]: a pre-transposed copy (0.5 MB a layer), so the decode does
+                # not transpose router_weight every step (48 transposes, ~1.5 ms of an 8.1 ms TP8 step on trn2)
+                moe.router_weight_t = torch.nn.Parameter(
+                    torch.empty(moe.router_weight.shape[1], moe.router_weight.shape[0], dtype=moe.router_weight.dtype),
+                    requires_grad=False)
+                set_weight_loader(moe.router_weight_t,
+                                  SafetensorsWeightLoader(transform=lambda slices, rank: slices[0][:].t().contiguous()))
                 moe.forward_decode = _selective_forward_decode(moe)
 
     def checkpoint_mappings(self) -> dict:
@@ -125,6 +132,8 @@ class Qwen3VLMoeTextModel(_Qwen3MoeModel):
             elif dst.endswith(".mlp.down_proj_weight"):
                 src = dst.removesuffix(".mlp.down_proj_weight") + ".mlp.experts.down_proj"
             out[dst] = [_checkpoint_key(k) for k in src] if isinstance(src, list) else _checkpoint_key(src)
+            if dst.endswith(".mlp.router_weight") and os.environ.get(SELECTIVE_ENV, "0") == "1":
+                out[dst + "_t"] = out[dst]
         return out
 
 
