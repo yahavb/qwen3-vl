@@ -24,6 +24,11 @@ spec:
               echo "PROVENANCE repo: commit $(git rev-parse HEAD)"
               mkdir -p /tmp/prof && cp "/cache/profile/$PROFILE_TAR" /tmp/p.tar && tar -xf /tmp/p.tar -C /tmp/prof
               bash scripts/profile_programs.sh /tmp/prof
+              for S in $(find /tmp/prof -name ntrace.pb -printf '%h\n'); do
+                echo "SYSTRACE session $S"
+                timeout 2400 neuron-explorer view -d "$S" --output-format parquet --output-file /tmp/sys_pq --ingest-only > /tmp/sys.log 2>&1 || tail -5 /tmp/sys.log
+                python3 scripts/systrace_programs.py /tmp/sys_pq || true
+              done
               echo "════════ ANALYZE DONE ════════"
           resources:
             requests: {cpu: 16, memory: 64Gi}
