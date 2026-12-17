@@ -122,6 +122,9 @@ spec:
                   A24XAIQ) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1"; ABL=no_attn_allreduce ;;
                   A24XAS) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1" ;;
                   V5XAS) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1 QV_ATTN_QKV_ISPLIT=1" ;;
+                  # *XAF: post-attention norm + router + batched experts in one nkilib moe_block_tkg call, fused attention
+                  A24XAF) FLAGS="--compile --vision compile --experts tp_fused --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
+                  V5XAF) FLAGS="--compile --vision compile --experts tp_fused --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   V5XAI) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1 QV_ATTN_QKV_ICOL=1" ;;
                   V5XAH) FLAGS="--compile --vision compile --experts tp_nki --attn tkg"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1 QV_ATTN_HWDGE=1" ;;
                   A24XA) FLAGS="--compile --vision compile --experts tp_nki --attn tkg --text-layers 24"; KENV="QWEN3_VL_MOE_DOWN_NOSWAP=1 QWEN3_VL_MOE_BATCHED_EXPERTS=1" ;;

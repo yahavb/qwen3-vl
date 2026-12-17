@@ -345,9 +345,22 @@ def _fused_kernel(eps, top_k):
         from torch_neuronx.nki_hop import wrap_nki
 
         def fused(hidden, gamma, router_t, gate_up, down):
+            import contextlib
+
+            import kmm  # the same in-trace experts swaps as the moe_tkg path (non-swap down, batched experts)
             from nkilib.core.moe_block.moe_block_tkg import moe_block_tkg
             from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, RouterActFnType
 
+            with contextlib.ExitStack() as patches:
+                if kmm.fused_enabled():
+                    patches.enter_context(kmm.fused_gate_up())
+                if kmm.enabled():
+                    patches.enter_context(kmm.column_tiled_gate_up())
+                return fused_call(moe_block_tkg, ActFnType, ExpertAffinityScaleMode, RouterActFnType, hidden, gamma,
+                                  router_t, gate_up, down)
+
+        def fused_call(moe_block_tkg, ActFnType, ExpertAffinityScaleMode, RouterActFnType, hidden, gamma, router_t,
+                       gate_up, down):
             return moe_block_tkg(inp=hidden, gamma=gamma, router_weights=router_t, expert_gate_up_weights=gate_up,
                                  expert_down_weights=down, eps=eps, top_k=top_k,
                                  router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=True,
