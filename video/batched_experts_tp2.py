@@ -55,21 +55,42 @@ def batched_experts_tp2(hidden, expert_idx, token_idx, gate_up_all, down_all, af
         bufs.append(sets)
     gu_w, dn_w = [None] * K, [None] * K
 
+    # QV_BX_LOAD: interleaved = per expert gate/up then down on one queue (a group's last gate/up waits behind the
+    # earlier experts' downs); gu_first = the group's gate/ups, then its downs; two_queues = gate/up on the sync
+    # engine's queue, down on the scalar engine's queue
+    mode = _os.environ.get("QV_BX_LOAD", "interleaved")
+    gu_q = {"engine": nisa.engine.sync} if mode == "two_queues" else {}
+    dn_q = {"engine": nisa.engine.scalar} if mode == "two_queues" else {}
+
     def load(k0):
         sets = bufs[(k0 // G) % n_buf]
-        for e in range(min(G, K - k0)):
-            k = k0 + e
-            off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
-            g_sb, d_tiles = sets[e]
-            g_view = gate_up_all.select(dim=0, index=off_k).slice(dim=0, start=off, end=off + Hs).reshape_dim(
+        ks = list(range(k0, min(K, k0 + G)))
+        offs = {k: expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k) for k in ks}
+
+        def gu_load(k):
+            g_sb = sets[k - k0][0]
+            g_view = gate_up_all.select(dim=0, index=offs[k]).slice(dim=0, start=off, end=off + Hs).reshape_dim(
                 dim=0, shape=(H0, H1s))
-            nisa.dma_copy(dst=g_sb, src=g_view, dge_mode=nisa.dge_mode.hwdge)
+            nisa.dma_copy(dst=g_sb, src=g_view, dge_mode=nisa.dge_mode.hwdge, **gu_q)
             gu_w[k] = g_sb.flatten_dims(2, 3)  # [H0, H1s, 2I]
+
+        def dn_load(k):
+            d_tiles = sets[k - k0][1]
             for t, d_sb in enumerate(d_tiles):
                 rows = min(P0, I - t * P0)
-                nisa.dma_copy(dst=d_sb, src=down_all.select(dim=0, index=off_k).slice(dim=0, start=t * P0, end=t * P0 + rows)
-                              .slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
+                nisa.dma_copy(dst=d_sb, src=down_all.select(dim=0, index=offs[k]).slice(dim=0, start=t * P0, end=t * P0 + rows)
+                              .slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge, **dn_q)
             dn_w[k] = d_tiles
+
+        if mode == "interleaved":
+            for k in ks:
+                gu_load(k)
+                dn_load(k)
+        else:
+            for k in ks:
+                gu_load(k)
+            for k in ks:
+                dn_load(k)
 
     load(0)
     h1_dim = dims.hidden_layout.get_h1_dim()
