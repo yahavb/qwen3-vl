@@ -38,7 +38,9 @@ spec:
               python3 -m pip uninstall -y -q sglang-neuron 2>&1 | tail -2 || true
               python3 -m pip install -q --no-deps --no-build-isolation -e /tmp/sglang-neuron 2>&1 | tail -3
               export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/moe-bench/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/moe-bench/hlo
-              timeout 3000 python3 scripts/moe_prefill_bench.py --cases "$CASES" || echo "MOEBENCH EXIT $?"
+              for B in ${HYB_BLOCKS:-256}; do
+                HYB_BLOCK=$B timeout 3000 python3 scripts/moe_prefill_bench.py --cases "$CASES" || echo "MOEBENCH EXIT $?"
+              done
               echo "════════ MOEBENCH DONE ════════"
           resources:
             claims:
@@ -54,7 +56,8 @@ spec:
             - {name: BRANCH, value: "vision"}
             - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
             - {name: PLUGIN_BRANCH, value: "vision"}
-            - {name: CASES, value: "hyb_cur512_1,hyb_cur2048_1401,hyb_ep4tp4_2048_1401,hyb_ep4tp4_512_87,hyb_ep16_2048_1401"}
+            - {name: CASES, value: "hyb_ep16_2048_1401,hyb_ep16_1024_900,hyb_ep16_512_87,hyb_ep16_512_1"}
+            - {name: HYB_BLOCKS, value: "256 512"}
       volumes:
         - name: node-cache
           hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}

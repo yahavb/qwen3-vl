@@ -29,6 +29,9 @@ CASES = {
     "hyb_ep4tp4_512_87": (32, 192, 512, 87),
     "hyb_ep16_2048_1401": (8, 768, 2048, 1401),
     "ep4tp4_512_87": (32, 192, 512, 87),
+    "hyb_ep16_512_87": (8, 768, 512, 87),
+    "hyb_ep16_512_1": (8, 768, 512, 1),
+    "hyb_ep16_1024_900": (8, 768, 1024, 900),
     "cur512_one": (128, 48, 512, 1),
     "cur512_87": (128, 48, 512, 87),
     "cur2048_1401": (128, 48, 2048, 1401),
@@ -56,7 +59,10 @@ def moe(x, gate_up, down, affinities, real):
     return moe_experts_blockwise(x, gate_up=gate_up, down=down, affinities=affinities, top_k=TOP_K, padding_mask=real)
 
 
-HYB_BLOCK = 256
+import os
+
+# the hybrid kernel's block (a multiple of 256)
+HYB_BLOCK = int(os.environ.get("HYB_BLOCK", "256"))
 
 
 def _hybrid_kernel():
@@ -136,7 +142,7 @@ for name in a.cases.split(","):
         times.append((time.perf_counter() - t) / WINDOW * 1e3)
     med = statistics.median(times)
     blocks = _num_blocks(tokens, TOP_K, local, HYB_BLOCK if hybrid else 128)
-    print("MOEBENCH " + json.dumps(dict(case=name, local_experts=local, cols=cols, tokens=tokens, real=n_real,
+    print("MOEBENCH " + json.dumps(dict(case=name, block=HYB_BLOCK if hybrid else 128, local_experts=local, cols=cols, tokens=tokens, real=n_real,
                                         static_blocks=blocks, built_s=round(built, 1), ms=round(med, 3),
                                         us_per_block=round(med * 1e3 / blocks, 2),
                                         x48_layers_ms=round(med * LAYERS, 1),
