@@ -313,13 +313,11 @@ def _moe_tkg_selective(hidden, gate_up, down, affinities, index):
     from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
     from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 
-    if kmm.fused_enabled():
-        patch = kmm.fused_gate_up()
-    elif kmm.enabled():
-        patch = kmm.column_tiled_gate_up()
-    else:
-        patch = contextlib.nullcontext()
-    with patch:
+    with contextlib.ExitStack() as patches:  # both may apply: the vendored loop's gate/up then column-tiled
+        if kmm.fused_enabled():
+            patches.enter_context(kmm.fused_gate_up())
+        if kmm.enabled():
+            patches.enter_context(kmm.column_tiled_gate_up())
         return moe_tkg(hidden, gate_up, down, affinities, index, is_all_expert=False, activation_fn=ActFnType.SiLU,
                        expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
 

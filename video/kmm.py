@@ -61,6 +61,11 @@ def column_tiled_gate_up():
         print("KMM column tiling: swap gate/up path traced (patch NOT effective)", file=sys.stderr, flush=True)
         return real_swap(*a, **k)
 
+    # video branch: the vendored selective loop (non-swap down) imports process_gate_up_projection itself: patch it too
+    import selective_expert_fused as vend_mod
+
+    real_vend_gate_up = vend_mod.process_gate_up_projection
+    vend_mod.process_gate_up_projection = gate_up
     moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = ColumnTiledParams, gate_up
     gate_up_mod._DGE_MODE_NONE = nisa.dge_mode.hwdge
     gate_up_mod.run_gate_up_projection_non_lhs_rhs_swap, gate_up_mod.run_gate_up_projection_lhs_rhs_swap = col, swap
@@ -68,6 +73,7 @@ def column_tiled_gate_up():
         yield
     finally:
         moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = real_params, real_gate_up
+        vend_mod.process_gate_up_projection = real_vend_gate_up
         gate_up_mod._DGE_MODE_NONE = real_dge
         gate_up_mod.run_gate_up_projection_non_lhs_rhs_swap, gate_up_mod.run_gate_up_projection_lhs_rhs_swap = real_col, real_swap
 
