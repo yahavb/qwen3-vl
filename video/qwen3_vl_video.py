@@ -550,8 +550,14 @@ def _tkg_attention_forward(self, hidden_states, position_embeddings, attention_m
         return self._hf_forward(hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
     layer = cache.layers[self.layer_idx]
     cos, sin = position_embeddings
-    out = _attn_tkg_local(self, hidden_states, cos, sin, text_pos, layer.keys, layer.values)
-    out = fc.all_reduce(out.reshape(1, -1).contiguous(), "sum", torch.distributed.group.WORLD)
+    # timing ablations (QV_ABLATE: no_attn_kernel / no_attn_allreduce): wrong output, the cost of a part
+    ablate = _os.environ.get("QV_ABLATE", "")
+    if ablate == "no_attn_kernel":
+        out = hidden_states.reshape(1, -1) * 0.5 + cos.reshape(1, -1)[:, :1] * 1e-9
+    else:
+        out = _attn_tkg_local(self, hidden_states, cos, sin, text_pos, layer.keys, layer.values)
+    if ablate != "no_attn_allreduce":
+        out = fc.all_reduce(out.reshape(1, -1).contiguous(), "sum", torch.distributed.group.WORLD)
     return out.reshape(hidden_states.shape), None
 
 
