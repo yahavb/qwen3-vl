@@ -1,0 +1,117 @@
+# Qwen3-VL-30B-A3B-Instruct VIDEO job on trn3 (TorchNeuron, native PyTorch): the Muse-Glimmer-30B video ladder.
+# Same video (media/cat_sunglasses.mp4), prompt ("Describe this video."), 8 frames, greedy 256 new tokens.
+# TP 2 (attention, lm_head) x EP 2 (experts, all-reduce) on m-lnc2; vision tower replicated.
+# RUNGS = subset of: V3 eager | V4 compiled text decoder, eager vision | V5 compiled both. Gate: V4/V5 tokens vs V3.
+# The pod clones this repo's `video` branch: push before you apply.
+#
+#   kubectl delete job qwen3-vl-30b-a3b-video --ignore-not-found
+#   kubectl apply -f qwen3-vl-30b-a3b-video-job.yaml
+#   kubectl logs -f job/qwen3-vl-30b-a3b-video > /tmp/qwen3-vl-30b-a3b-video
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: qwen3-vl-30b-a3b-video
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: qwen3-vl-30b-a3b-video
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+      resourceClaims:
+        - name: neuron
+          resourceClaimTemplateName: m-lnc2
+      containers:
+        - name: inference
+          image: public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.0-ubuntu26.04
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              set -euo pipefail
+              JOB_T0=$(date +%s); export STEP_TIMES=/tmp/step_times.tsv; : > "$STEP_TIMES"
+              t_mark() {
+                local now; now=$(date +%s)
+                [ -n "${T_NAME:-}" ] && printf '%s\t%s\n' "$((now - T_START))" "$T_NAME" >> "$STEP_TIMES"
+                T_NAME="$1"; T_START=$now
+              }
+              t_mark "git clone"
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              GIT_SHA=$(git rev-parse HEAD)
+              echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $GIT_SHA — $(git log -1 --pretty=%s)"
+
+              t_mark "pip install"
+              python3 -m pip install -q "transformers==$TRANSFORMERS_VERSION" accelerate pillow imageio-ffmpeg duckdb
+              # the video processor needs torchvision; --no-deps so pip cannot swap torch (torch_neuronx ABI)
+              python3 -m pip install -q --no-deps torchvision==0.29.0
+              python3 -c 'import torch, torchvision, torch_neuronx, transformers; print("PROVENANCE: torch", torch.__version__, "torch_neuronx", torch_neuronx.__version__, "transformers", transformers.__version__, "torchvision", torchvision.__version__)'
+              sha256sum "$VIDEO" | sed 's/^/PROVENANCE VIDEO: /'
+
+              t_mark "model download"
+              mkdir -p "$HF_HOME" "$NEURON_COMPILE_CACHE_URL"
+              python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID', revision='$MODEL_REV'))"
+
+              mkdir -p /tmp/results
+              for RUNG in $RUNGS; do
+                case "$RUNG" in
+                  V3) FLAGS="" ;;
+                  V4) FLAGS="--compile --vision eager" ;;
+                  V5) FLAGS="--compile --vision compile" ;;
+                  *) echo "unknown rung $RUNG"; exit 1 ;;
+                esac
+                t_mark "rung $RUNG (load + compile + warmup + timed)"
+                echo "████ RUNG $RUNG  flags: $FLAGS ████"
+                torchrun --nproc_per_node="$TP_DEGREE" --master_port=29500 \
+                  video/run_qwen3_vl_moe_video.py $FLAGS --video "$VIDEO" --video-frames "$VIDEO_FRAMES" \
+                  --max-new-tokens "$MAX_NEW_TOKENS" 2>&1 | tee "/tmp/results/rung_$RUNG.txt" \
+                  || echo "████ RUNG $RUNG FAILED ████"
+                grep -E "^(Traceback|[A-Za-z]+Error)" "/tmp/results/rung_$RUNG.txt" | head -5 || true
+                echo "████ RUNG $RUNG DONE ████"
+              done
+              t_mark ""
+              echo "════════ RESULTS ════════"
+              grep -H "^SUMMARY\|^ANSWER\|^DETERMINISM\|^VISION CHECK\|^RUN CONFIG\|^LOAD" /tmp/results/rung_V*.txt 2>/dev/null || true
+              python3 scripts/compare_rungs.py /tmp/results || true
+              echo "════════ E2E TIMING ════════"
+              python3 scripts/print_step_times.py "$STEP_TIMES" "$(( $(date +%s) - JOB_T0 ))"
+              echo "════════ RUN DONE ($GIT_SHA) ════════"
+              [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
+          resources:
+            claims:
+              - name: neuron
+            requests: {cpu: 22, memory: 220Gi, ephemeral-storage: 60Gi}
+            limits: {cpu: 44, memory: 400Gi, ephemeral-storage: 120Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache}
+            - {name: dshm, mountPath: /dev/shm}
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: NEURON_RT_LOG_LEVEL, value: "ERROR"}
+            - {name: NEURON_CC_LOG_LEVEL, value: "ERROR"}
+            - {name: TORCH_NEURONX_LOG_LEVEL, value: "ERROR"}
+            - {name: NEURON_CC_FLAGS, value: "--model-type=transformer"}
+            - {name: HF_HOME, value: "/cache/hf"}
+            - {name: NEURON_COMPILE_CACHE_URL, value: "/cache/torchneuron/compile-cache"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "video"}
+            - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
+            - {name: MODEL_REV, value: "9c4b90e1e4ba969fd3b5378b57d966d725f1b86c"}
+            - {name: TRANSFORMERS_VERSION, value: "5.27.1"}
+            - {name: TP_DEGREE, value: "2"}
+            - {name: RUNGS, value: "V3 V4 V5"}
+            - {name: VIDEO, value: "media/cat_sunglasses.mp4"}
+            - {name: VIDEO_FRAMES, value: "8"}
+            - {name: MAX_NEW_TOKENS, value: "256"}
+            - {name: KEEP_ALIVE_S, value: "0"}
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}

@@ -1,0 +1,254 @@
+"""Make Qwen3-VL-30B-A3B's video path run on Trainium with TorchNeuron, eager and torch.compile(fullgraph=True).
+
+Ported from Muse-Glimmer-30B's muse_compile.py / muse_inputs.py. What differs for Qwen3-VL-MoE:
+
+1. MoE experts. The stock "eager" experts loop over the experts hit (`nonzero`, data-dependent), so they cannot compile
+   fullgraph. `static_experts_forward` (registered as experts_implementation="neuron_static"): one token per step
+   (decode) gathers the top-k experts' weights (transformers' batched_mm); a prompt (prefill) runs every local expert
+   on every token and weights the outputs (dense, static shapes; 64 local experts at EP 2).
+2. Vision tower. The grid metadata (cu_seqlens, rotary position ids, position-embedding interpolation taps) is
+   computed on the host once and passed in as kwargs (transformers pops them). Compiled, the per-segment attention
+   (`torch.split(lengths.tolist())`) is replaced by one batched SDPA over equal-length segments (a video's segments are
+   its temporal patches, all h*w long).
+3. Deepstack. The decoder adds three vision-layer features to the first three layers at the video positions with a
+   boolean-mask index (data-dependent shape); `index_deepstack` adds them at host-computed positions instead.
+4. M-RoPE. The 3-D position ids come from the model's own get_rope_index, on the host; decode positions are
+   p + rope_delta on the three rope axes.
+"""
+import hashlib
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from transformers import StaticCache
+from transformers.cache_utils import StaticLayer
+from transformers.integrations.moe import ExpertsInterface, batched_mm_experts_forward
+from transformers.models.qwen3_vl_moe import modeling_qwen3_vl_moe as qm
+from transformers.vision_utils import (
+    get_vision_cu_seqlens,
+    get_vision_interpolation_indices_and_weights,
+    get_vision_position_ids,
+)
+
+# ---------------------------------------------------------------- inputs
+
+
+def load_video(path, n_frames):
+    """n_frames sampled evenly, plus metadata so the prompt gets the real timestamps (as Muse's muse_inputs)."""
+    import imageio_ffmpeg
+    from transformers.video_utils import VideoMetadata
+
+    print(f"VIDEO {path} sha256={hashlib.sha256(open(path, 'rb').read()).hexdigest()}")
+    reader = imageio_ffmpeg.read_frames(path)
+    meta = next(reader)
+    w, h = meta["size"]
+    frames = [np.frombuffer(f, dtype=np.uint8).reshape(h, w, 3) for f in reader]
+    idx = np.linspace(0, len(frames) - 1, n_frames).round().astype(int).tolist()
+    print(f"VIDEO {w}x{h} {len(frames)} frames @ {meta['fps']} fps, sampled {idx}")
+    md = VideoMetadata(total_num_frames=len(frames), fps=meta["fps"], frames_indices=idx, width=w, height=h)
+    return np.stack([frames[i] for i in idx]), md
+
+
+def build_inputs(processor, prompt, video):
+    """Chat-template the prompt with the pre-sampled frames. CPU tensors."""
+    frames, md = video
+    messages = [{"role": "user", "content": [{"type": "video", "video": "frames"}, {"type": "text", "text": prompt}]}]
+    text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+    return processor(text=text, videos=[frames], video_metadata=[md], do_sample_frames=False, return_tensors="pt")
+
+
+def rope_positions(model, inp):
+    """(position_ids [4, 1, T] for the prompt: text row + 3 M-RoPE rows, rope_delta int). Host side."""
+    ids = inp["input_ids"]
+    tt = inp.get("mm_token_type_ids")
+    if tt is None:  # text 0, image 1, video 2
+        tt = (ids == model.config.video_token_id).int() * 2
+    pos3, delta = model.model.get_rope_index(ids, mm_token_type_ids=tt, video_grid_thw=inp["video_grid_thw"],
+                                             attention_mask=inp.get("attention_mask"))
+    text = torch.arange(ids.shape[1]).view(1, 1, -1)
+    return torch.cat([text, pos3.to(text.dtype)], dim=0), int(delta.reshape(-1)[0])
+
+
+def decode_positions(p, delta, device):
+    """[4, 1, 1] for decode position p: the text position, then p + delta on the three rope axes."""
+    return torch.tensor([p, p + delta, p + delta, p + delta], device=device).view(4, 1, 1)
+
+
+# ---------------------------------------------------------------- MoE experts
+
+
+def static_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """Static-shape experts. Few rows (decode): gather the routed experts (batched_mm). Many rows (prefill): every
+    local expert on every row, weighted by the routing weight (0 for experts the row did not pick, and for EP
+    sentinels = routes to another rank's experts)."""
+    rows, k = top_k_index.shape
+    if rows * k <= 64:
+        return batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+    n = self.gate_up_proj.shape[0]  # local experts
+    dense_w = torch.zeros(rows, n + 1, dtype=torch.float32, device=hidden_states.device)
+    dense_w = dense_w.scatter_add(1, top_k_index.clamp(max=n), top_k_weights.float())[:, :n]  # [rows, n]
+    gate_up = torch.einsum("th,eoh->eto", hidden_states, self.gate_up_proj)  # [n, rows, 2I]
+    act = self._apply_gate(gate_up)  # [n, rows, I]
+    out = torch.einsum("eti,ehi->eth", act, self.down_proj)  # [n, rows, H]
+    return torch.einsum("eth,te->th", out.float(), dense_w).to(hidden_states.dtype)
+
+
+ExpertsInterface.register("neuron_static", static_experts_forward)
+
+
+# ---------------------------------------------------------------- deepstack
+
+
+def _index_deepstack(self, hidden_states, visual_pos, visual_embeds):
+    """Stock _deepstack_process adds the features at a boolean mask; with an index tensor (host positions) it adds
+    them with index_add (static shape). Same sum."""
+    if visual_pos.dtype == torch.bool:
+        return _STOCK_DEEPSTACK(self, hidden_states, visual_pos, visual_embeds)
+    out = hidden_states[0].index_add(0, visual_pos, visual_embeds.to(hidden_states.dtype))
+    return out.unsqueeze(0)
+
+
+_STOCK_DEEPSTACK = qm.Qwen3VLMoeTextModel._deepstack_process
+qm.Qwen3VLMoeTextModel._deepstack_process = _index_deepstack
+
+
+# ---------------------------------------------------------------- vision tower
+
+
+def precompute_vision_kwargs(visual, grid_thw):
+    """Grid metadata for one fixed video size, computed on the host as the tower does; the tower pops them."""
+    return dict(
+        cu_seqlens=get_vision_cu_seqlens(grid_thw),
+        position_ids=get_vision_position_ids(grid_thw, visual.spatial_merge_size),
+        **dict(zip(("interp_indices", "interp_weights"), get_vision_interpolation_indices_and_weights(
+            grid_thw, num_grid_per_side=visual.num_grid_per_side, mode=visual.interpolation_mode,
+            align_corners=visual.interpolation_align_corners, spatial_merge_size=visual.config.spatial_merge_size))),
+    )
+
+
+_SEGMENT_LEN = {}
+
+
+def _batched_vision_attention(self, hidden_states, cu_seqlens, position_embeddings=None, max_seqlen=None, **kwargs):
+    """Stock math, the segments batched: every segment of a video is one temporal patch, all the same length."""
+    seq = hidden_states.shape[0]
+    seg = _SEGMENT_LEN["len"]
+    q, k, v = self.qkv(hidden_states).reshape(seq, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+    cos, sin = position_embeddings
+    q, k = qm.apply_rotary_pos_emb_vision(q, k, cos, sin)
+    q, k, v = (t.reshape(seq // seg, seg, self.num_heads, -1).transpose(1, 2) for t in (q, k, v))
+    out = F.scaled_dot_product_attention(q, k, v, scale=self.scaling)  # [segments, heads, seg, d]
+    return self.proj(out.transpose(1, 2).reshape(seq, -1).contiguous())
+
+
+def video_features(model, pixel_values, grid_thw, **vk):
+    """(video embeds [N, H], deepstack features [3 x [N, H]]) without the per-video split (.tolist())."""
+    out = model.model.visual(pixel_values.to(model.model.visual.dtype), grid_thw=grid_thw, return_dict=True, **vk)
+    return out.pooler_output, tuple(out.deepstack_features)
+
+
+_COMPILED = {}
+
+
+def make_vision(model, pixel_values, grid_thw, compile=False):
+    """A callable returning (embeds, deepstack) for this one video. Host metadata either way."""
+    dev = pixel_values.device
+    vk_cpu = precompute_vision_kwargs(model.model.visual, grid_thw.cpu())
+    if not compile:
+        return lambda: video_features(model, pixel_values, grid_thw, **{k: v.to(dev) for k, v in vk_cpu.items()})
+    lens = (vk_cpu["cu_seqlens"][1:] - vk_cpu["cu_seqlens"][:-1]).unique()
+    assert lens.numel() == 1, f"segments differ in length: {lens.tolist()}"
+    _SEGMENT_LEN["len"] = int(lens[0])
+    qm.Qwen3VLMoeVisionAttention.forward = _batched_vision_attention
+    vk = {k: v.to(dev) for k, v in vk_cpu.items()}
+    if "vision" not in _COMPILED:
+        _COMPILED["vision"] = torch.compile(lambda pv, g, kw: video_features(model, pv, g, **kw),
+                                            fullgraph=True, dynamic=False)
+    fn = _COMPILED["vision"]
+    return lambda: fn(pixel_values, grid_thw, vk)
+
+
+def restore_stock_vision_attention():
+    qm.Qwen3VLMoeVisionAttention.forward = _STOCK_VISION_ATTENTION
+
+
+_STOCK_VISION_ATTENTION = qm.Qwen3VLMoeVisionAttention.forward
+
+
+# ---------------------------------------------------------------- text decoder
+
+
+def make_static_cache(text_config, max_cache_len, dtype, device, tp_size=1):
+    """StaticCache allocated up front (lazy allocation would make the first prefill trace an empty cache)."""
+    cache = StaticCache(config=text_config, max_cache_len=max_cache_len)
+    cache.layers = [StaticLayer(max_cache_len=max_cache_len) for _ in cache.layers]
+    kv_heads = text_config.num_key_value_heads // tp_size  # colwise k/v_proj under TP
+    cache.early_initialization(1, kv_heads, text_config.head_dim, dtype, device)
+    return cache
+
+
+def _logits(model, hidden):
+    return model.lm_head(hidden[:, -1:])[:, -1]
+
+
+def make_step(model, compile=False):
+    """One decode token over the StaticCache -> last-position logits."""
+
+    def step(ids, cache, pos4):
+        h = model.model.language_model(input_ids=ids, cache=cache, use_cache=True, position_ids=pos4).last_hidden_state
+        return _logits(model, h)
+
+    return torch.compile(step, fullgraph=True, dynamic=False) if compile else step
+
+
+def make_prefill(model, compile=False):
+    """Prefill from text ids + video features at host positions (index_copy, static shape) + deepstack."""
+
+    def prefill(text_ids, vid_pos, feats, deepstack, cache, pos4):
+        embeds = model.model.language_model.embed_tokens(text_ids)
+        embeds = embeds[0].index_copy(0, vid_pos, feats.to(embeds.dtype)).unsqueeze(0)
+        h = model.model.language_model(inputs_embeds=embeds, cache=cache, use_cache=True, position_ids=pos4,
+                                       visual_pos_masks=vid_pos, deepstack_visual_embeds=list(deepstack)
+                                       ).last_hidden_state
+        return _logits(model, h)
+
+    return torch.compile(prefill, fullgraph=True, dynamic=False) if compile else prefill
+
+
+def split_video_tokens(input_ids, video_token_id):
+    """(text ids with the video placeholders -> 0, sorted video positions). Host side."""
+    mask = input_ids[0] == video_token_id
+    return input_ids.masked_fill(mask.unsqueeze(0), 0), mask.nonzero().squeeze(-1)
+
+
+def greedy_generate(step, prefill, prompt_len, rope_delta, cache, max_new_tokens, device, sync=lambda: None):
+    """Greedy over two graphs: prefill (returns logits, timing its vision part) and a 1-token decode.
+    Reuse the same cache across calls (reset here): a new cache object would fail dynamo's guards.
+    Returns (new_tokens [1, n], ttft_s, decode_s)."""
+    cache.reset()
+    t0 = time.time()
+    nxt = prefill(cache).argmax(-1, keepdim=True)
+    sync()
+    ttft = time.time() - t0
+    tokens = [nxt]
+    t1 = time.time()
+    for i in range(max_new_tokens - 1):
+        nxt = step(nxt, cache, decode_positions(prompt_len + i, rope_delta, device)).argmax(-1, keepdim=True)
+        tokens.append(nxt)
+    sync()
+    return torch.cat(tokens, dim=-1), ttft, time.time() - t1
+
+
+def feature_diff(ref, out):
+    ref, out = ref.float().flatten(), out.float().flatten()
+    return (ref - out).abs().max().item(), F.cosine_similarity(ref, out, dim=0).item()
+
+
+def matching_prefix(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
