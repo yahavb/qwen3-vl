@@ -291,7 +291,15 @@ def to_tp_experts(model):
         del full_dn
         del ex.gate_up_proj, ex.down_proj  # free the EP copies
         layer.mlp.forward = _tp_moe_forward.__get__(layer.mlp)
+    del gu, dn
     torch.neuron.synchronize()
+    # the freed EP copies sit in torch's caching allocator; the runtime loads NEFFs outside it (NRT_RESOURCE otherwise)
+    import gc
+
+    gc.collect()
+    for fn in ("empty_cache",):
+        if hasattr(torch.neuron, fn):
+            getattr(torch.neuron, fn)()
 
 
 def _moe_tkg_selective(hidden, gate_up, down, affinities, index):

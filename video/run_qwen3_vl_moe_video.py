@@ -52,7 +52,13 @@ model = AutoModelForImageTextToText.from_pretrained(
 dev = model.device
 if args.compile and args.experts == "tp_nki":
     t_rs = time.time()
+    mem = lambda: {k: round(getattr(torch.neuron, k)() / 2**30, 2) for k in ("memory_allocated", "memory_reserved")
+                   if hasattr(torch.neuron, k)}
+    if rank0:
+        print(f"MEMORY before re-shard (GiB): {mem()}")
     qv.to_tp_experts(model)
+    if rank0:
+        print(f"MEMORY after re-shard (GiB): {mem()}")
     if rank0:
         print(f"EXPERTS re-sharded EP -> TP on the intermediate dim in {time.time() - t_rs:.1f}s "
               f"(gate_up {tuple(model.model.language_model.layers[0].mlp.nk_gate_up.shape)})")
