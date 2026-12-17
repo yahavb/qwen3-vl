@@ -199,7 +199,14 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     # every load in flight before any compute. QWEN3_VL_MOE_DOWN_LOAD_SCALAR=1: the down loads go out on the Scalar
     # engine's hardware DGE queue, so they run alongside the gate/up loads on the Sync queue instead of behind them
     dn_kw = {"engine": nisa.engine.scalar} if os.environ.get("QWEN3_VL_MOE_DOWN_LOAD_SCALAR", "0") == "1" else {}
-    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))}", file=sys.stderr, flush=True)
+    # QWEN3_VL_MOE_LOAD_SPREAD=1: every third expert's gate/up and down loads go out as software-DGE DMAs on GpSimd,
+    # a third issue queue next to Sync (gate/up) and Scalar (down); each dynamic-index load costs ~0.6 us of serial
+    # issue (SGLang TP16: 225.30 -> 227.68 tok/s). Software DGE takes no engine= (that is hwdge-only).
+    spread = os.environ.get("QWEN3_VL_MOE_LOAD_SPREAD", "0") == "1"
+    sw_kw = {"dge_mode": nisa.dge_mode.swdge}
+    on_sw = [k for k in range(K) if spread and k % 3 == 2]
+    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
+          file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
         dn_w.append(sbm.alloc_stack((W, Hs), dtype=down_all.dtype, name=f"bx_dn_{j}", buffer=nl.sbuf))
@@ -213,14 +220,14 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
             .slice(dim=3, start=0, end=I)
         )
         gu_k = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_all.dtype, name=f"bx_gu_{k}", buffer=nl.sbuf)
-        nisa.dma_copy(dst=gu_k, src=gu_v, dge_mode=nisa.dge_mode.hwdge)
+        sw = k in on_sw
+        nisa.dma_copy(dst=gu_k, src=gu_v, **(sw_kw if sw else {"dge_mode": nisa.dge_mode.hwdge}))
         gu_w.append(gu_k)
         r = (k % 2) * I
         nisa.dma_copy(
             dst=dn_w[k // 2].slice(dim=0, start=r, end=r + I),
             src=down_all.select(dim=0, index=off_k).slice(dim=0, start=0, end=I).slice(dim=1, start=off, end=off + Hs),
-            dge_mode=nisa.dge_mode.hwdge,
-            **dn_kw,
+            **(sw_kw if sw else dict(dge_mode=nisa.dge_mode.hwdge, **dn_kw)),
         )
 
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
