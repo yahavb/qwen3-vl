@@ -52,8 +52,16 @@ spec:
               python3 -c 'import torch, torchvision, torch_neuronx, transformers; print("PROVENANCE: torch", torch.__version__, "torch_neuronx", torch_neuronx.__version__, "transformers", transformers.__version__, "torchvision", torchvision.__version__)'
               sha256sum "$VIDEO" | sed 's/^/PROVENANCE VIDEO: /'
 
+              # compile caches on the node, one per code hash (the video code + transformers version): a rerun of
+              # unchanged code skips the ~7 min compile; changed code gets a fresh cache, never a stale one
+              CODE_HASH=$(cat video/*.py | sha1sum | cut -c1-10)-tf$TRANSFORMERS_VERSION
+              export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/video/cc/$CODE_HASH/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/video/cc/$CODE_HASH/hlo \
+                NKI_COMPILE_CACHE_URL=/cache/video/cc/$CODE_HASH/nki NEURON_COMPILE_CACHE_URL=/cache/video/cc/$CODE_HASH/neuron
+              mkdir -p "$TORCH_NEURONX_NEFF_CACHE_DIR" "$TORCH_NEURONX_HLO_CACHE_DIR" "$NKI_COMPILE_CACHE_URL" "$NEURON_COMPILE_CACHE_URL"
+              echo "PROVENANCE compile cache: /cache/video/cc/$CODE_HASH ($(find /cache/video/cc/$CODE_HASH -type f | wc -l) files)"
+
               t_mark "model download"
-              mkdir -p "$HF_HOME" "$NEURON_COMPILE_CACHE_URL"
+              mkdir -p "$HF_HOME"
               python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID', revision='$MODEL_REV'))"
 
               mkdir -p /tmp/results
@@ -109,7 +117,6 @@ spec:
             - {name: TORCH_NEURONX_LOG_LEVEL, value: "ERROR"}
             - {name: NEURON_CC_FLAGS, value: "--model-type=transformer"}
             - {name: HF_HOME, value: "/cache/hf"}
-            - {name: NEURON_COMPILE_CACHE_URL, value: "/cache/torchneuron/compile-cache"}
             - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
             - {name: BRANCH, value: "video"}
             - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
