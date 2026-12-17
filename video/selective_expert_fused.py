@@ -262,6 +262,9 @@ def _selective_expert_moe_tkg(
 
         noswap_down = os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
         fused_gate_up = os.environ.get(FUSED_GATE_UP_ENV, "0") == "1"
+        import sys as _sys  # video branch: trace-time marker
+        print(f"KMM selective loop traced: noswap_down={noswap_down} fused_gate_up={fused_gate_up} I={dims.I}",
+              file=_sys.stderr, flush=True)
         if noswap_down:
             kernel_assert(
                 params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE,
