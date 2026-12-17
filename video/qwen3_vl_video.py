@@ -356,15 +356,15 @@ def _moe_router_selective(hidden, router_t, gate_up, down, top_k):
 def _router_kernel(top_k):
     key = ("router", top_k)
     if key not in _NKI:
-        import functools
         import os
 
         import nki
         from torch_neuronx.nki_hop import wrap_nki
 
-        fn = functools.partial(_moe_router_selective, top_k=top_k)
-        functools.update_wrapper(fn, _moe_router_selective)
-        _NKI[key] = wrap_nki(nki.jit(fn))[int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
+        def moe_router_selective(hidden, router_t, gate_up, down):  # top_k from the closure (a partial loses it)
+            return _moe_router_selective(hidden, router_t, gate_up, down, top_k)
+
+        _NKI[key] = wrap_nki(nki.jit(moe_router_selective))[int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
     return _NKI[key]
 
 
