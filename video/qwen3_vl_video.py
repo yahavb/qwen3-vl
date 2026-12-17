@@ -191,6 +191,9 @@ def make_static_cache(text_config, max_cache_len, dtype, device, tp_size=1):
 
 def _logits(model, hidden):
     """(greedy next token [1, 1], top-1 minus top-2 logit [1, 1] fp32), both inside the graph."""
+    if hidden.shape[1] == 1 and _os.environ.get("QV_ABLATE", "") == "no_logits":  # timing: lm_head + top-2 skipped
+        v = hidden[:, -1, :1].float()
+        return (v * 0).long(), v
     top = model.lm_head(hidden[:, -1:])[:, -1].float().topk(2, dim=-1)
     return top.indices[:, :1], top.values[:, :1] - top.values[:, 1:]
 
