@@ -168,6 +168,8 @@ spec:
             - {name: QWEN3_VL_MOE_DOWN_LOAD_SCALAR, value: "1"}
             - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
+            - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
+            - {name: QWEN3_VL_MOE_ATTN_QKV_ICOL, value: "1"}
             - {name: CLIENT_RUNS, value: "4"}
             - {name: RUN_GSM8K, value: "1"}
             - {name: GSM8K_N, value: "100"}
