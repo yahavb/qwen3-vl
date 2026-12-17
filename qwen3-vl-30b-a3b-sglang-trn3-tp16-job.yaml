@@ -164,6 +164,7 @@ spec:
             - {name: QWEN3_VL_MOE_FUSED_DECODE, value: "1"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
+            - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
             - {name: CLIENT_RUNS, value: "4"}
             - {name: RUN_GSM8K, value: "1"}
             - {name: GSM8K_N, value: "100"}
