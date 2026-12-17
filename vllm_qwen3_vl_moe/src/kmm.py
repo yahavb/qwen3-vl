@@ -48,3 +48,36 @@ def install() -> None:
     traced.__wrapped__ = real
     moe_tkg_mod._selective_expert_moe_tkg = traced
     print("KMM selective loop installed", file=sys.stderr, flush=True)
+    if os.environ.get(EAGER_ENV, "0") == "1":
+        _install_eager()
+
+
+# QWEN3_VL_MOE_EAGER_AFFINITIES=1 (with the batched experts): the router hands the experts kernel its top-k values
+EAGER_ENV = "QWEN3_VL_MOE_EAGER_AFFINITIES"
+
+
+def _install_eager() -> None:
+    """moe_block_tkg's router call returns the [1, k] top-k values (return_eager_affi) and skips the dense [1, E]
+    one-hot scatter loop (skip_store_expert_affinities); its experts call gets them as expert_affinities_eager."""
+    from nkilib.core.moe_block import moe_block_tkg as block_mod
+
+    real_router, real_experts = block_mod._router_topk, block_mod._moe_tkg
+    held = {}
+
+    def router(*a, **kw):
+        if kw.get("expert_index") is not None and kw["expert_index"].shape[0] == 1 and not kw.get("return_eager_affi"):
+            kw.update(return_eager_affi=True, skip_store_expert_affinities=True)
+            out = real_router(*a, **kw)
+            held["eager"] = out[3]
+            print("KMM router: eager top-k affinities, no dense scatter", file=sys.stderr, flush=True)
+            return out
+        return real_router(*a, **kw)
+
+    def experts(*a, **kw):
+        e = held.pop("eager", None)
+        if e is not None and kw.get("expert_affinities_eager") is None:
+            kw["expert_affinities_eager"] = e
+        return real_experts(*a, **kw)
+
+    block_mod._router_topk, block_mod._moe_tkg = router, experts
+    print("KMM eager affinities installed", file=sys.stderr, flush=True)
