@@ -38,7 +38,9 @@ spec:
               python3 -m pip uninstall -y -q sglang-neuron 2>&1 | tail -2 || true
               python3 -m pip install -q --no-deps --no-build-isolation -e /tmp/sglang-neuron 2>&1 | tail -3
               export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/moe-bench/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/moe-bench/hlo
-              for B in ${HYB_BLOCKS:-256}; do
+              # BENCH_CMD runs another one-device bench script instead of the MoE cases (e.g. scripts/giga_attn_bench.py)
+              if [ -n "${BENCH_CMD:-}" ]; then timeout 3000 $BENCH_CMD || echo "BENCH EXIT $?"; HYB_BLOCKS=""; fi
+              for B in ${HYB_BLOCKS-256}; do
                 HYB_BLOCK=$B timeout 3000 python3 scripts/moe_prefill_bench.py --cases "$CASES" || echo "MOEBENCH EXIT $?"
               done
               if [ -n "${PROFILE_CASE:-}" ]; then
@@ -77,6 +79,7 @@ spec:
             - {name: CASES, value: "hyb_ep16_2048_1401,hyb_ep16_1024_900,hyb_ep16_512_87,hyb_ep16_512_1"}
             - {name: HYB_BLOCKS, value: "256"}
             - {name: PROFILE_CASE, value: ""}
+            - {name: BENCH_CMD, value: ""}
       volumes:
         - name: node-cache
           hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
