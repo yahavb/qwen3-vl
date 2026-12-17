@@ -51,3 +51,35 @@ for f in files:
     for k, r in g.iterrows():
         print(f"  {k[:60]:60s} n={int(r['count']):5d} median={r['median'] / 1e6:8.3f} min={r['min'] / 1e6:8.3f} "
               f"max={r['max'] / 1e6:8.3f} total={r['sum'] / 1e6:9.1f}")
+
+# collectives inside each program's executions: cc_running events that fall in an nc_exec_running window on the same
+# NeuronCore (nc_idx, pcore_idx), summed per execution, then the median per program
+import numpy as np
+
+for f in files:
+    if not f.endswith("SystemProfileEvents.parquet"):
+        continue
+    df = pq.read_table(f).to_pandas()
+    ex = df[df["name"] == "nc_exec_running"].copy()
+    ex["program"] = ex["extra_attributes_json"].map(lambda s: (json.loads(s) if isinstance(s, str) and s else {}).get("model_name", "?"))
+    cc_names = [n for n in df["name"].unique() if str(n).startswith("cc_")]
+    print("SYSTRACE collective event kinds:", cc_names)
+    for kind in cc_names:
+        cc = df[df["name"] == kind]
+        rows = []
+        for (nc, pc), exg in ex.groupby(["nc_idx", "pcore_idx"]):
+            ccg = cc[(cc["nc_idx"] == nc) & (cc["pcore_idx"] == pc)].sort_values("start_ts")
+            starts, ends, durs = ccg["start_ts"].to_numpy(), ccg["end_ts"].to_numpy(), ccg["duration_ns"].to_numpy()
+            csum = np.concatenate([[0], np.cumsum(durs)])
+            for _, e in exg.iterrows():
+                lo, hi = np.searchsorted(starts, e["start_ts"]), np.searchsorted(starts, e["end_ts"])
+                rows.append((e["program"], e["duration_ns"], hi - lo, csum[hi] - csum[lo]))
+        if not rows:
+            continue
+        import pandas as pd
+        r = pd.DataFrame(rows, columns=["program", "exec_ns", "n", "cc_ns"])
+        g = r.groupby("program").median()
+        print(f"SYSTRACE {kind} inside executions (median per execution):")
+        for k, v in g.iterrows():
+            print(f"  {k[:50]:50s} exec={v['exec_ns'] / 1e6:8.3f} ms  {kind} n={v['n']:6.0f}  time={v['cc_ns'] / 1e6:8.3f} ms "
+                  f"({100 * v['cc_ns'] / v['exec_ns']:.0f}%)")
