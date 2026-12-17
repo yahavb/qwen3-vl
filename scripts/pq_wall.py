@@ -93,3 +93,12 @@ if want:
             top_ops = ops[name].sort_values(ascending=False).head(3)
             print(f"PQW line {name:40s} instr {v / 1e6 / len(execs):7.3f} ms  "
                   + ", ".join(f"{o} {t / 1e6 / len(execs):.2f}" for o, t in top_ops.items()))
+
+if cc is not None:
+    c = pq.read_table(files["CcOp"]).to_pandas()
+    keys = [k for k in ("operation", "algorithm", "dtype", "input_size", "replica_group") if k in c.columns]
+    g = c.groupby(keys).agg(n=("duration_ns", "size"), med_us=("duration_ns", lambda v: float(np.median(v)) / 1e3),
+                            bus_gbps=("bus_bandwidth", "median"), delay_us=("cc_trigger_start_delay",
+                                                                            lambda v: float(np.median(v)) / 1e3))
+    for k, r in g.sort_values("n", ascending=False).head(8).iterrows():
+        print(f"PQW cc {k}: n={int(r.n)} median {r.med_us:.1f} us, bus bw {r.bus_gbps}, trigger delay {r.delay_us:.1f} us")
