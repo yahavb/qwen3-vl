@@ -215,6 +215,7 @@ def setup_local_logits(model):
     if w.shape[0] * world != vocab:
         return False
     model.qv_lm_w, model.qv_lm_off = w.contiguous(), rank * w.shape[0]
+    model.qv_world, model.qv_rank = world, rank
     if _os.environ.get("QV_LOGITS_NKI", "0") == "1":
         # [H, V / world] for the kernel's weight streams; the stock [V / world, H] copy is freed (no HBM to spare)
         model.qv_lm_wt = w.t().contiguous()
@@ -258,7 +259,11 @@ def _logits_local(model, hidden):
         v1, i1 = logits.max(dim=-1, keepdim=True)
         v2 = logits.scatter(1, i1, float("-inf")).max(dim=-1, keepdim=True).values
     loc = torch.cat([v1, v2, (i1 + model.qv_lm_off).float()], dim=-1)  # [1, 3]; ids < 2^24: exact in fp32
-    allv = fc.all_gather_tensor(loc, 0, torch.distributed.group.WORLD)  # [world, 3], rank order = vocab order
+    # [world, 3] in rank (= vocab) order by a sum all-reduce of per-rank slots: the compiled all_gather_tensor gave
+    # wrong picks (a full-model run with the stock GEMV + this path diverged at the first decode token)
+    w_, r_ = model.qv_world, model.qv_rank
+    vec = torch.cat([loc.new_zeros(1, 3 * r_), loc, loc.new_zeros(1, 3 * (w_ - 1 - r_))], dim=-1)
+    allv = fc.all_reduce(vec, "sum", torch.distributed.group.WORLD).view(w_, 3)
     best = allv[:, 0].argmax().view(1, 1)  # first max: the lowest vocab id on ties, as a global argmax
     nxt = allv[:, 2:3].gather(0, best).long()  # gather, not allv[best]: static shape (no unbacked symbol)
     top2 = torch.cat([allv[:, 0], allv[:, 1]]).topk(2).values
