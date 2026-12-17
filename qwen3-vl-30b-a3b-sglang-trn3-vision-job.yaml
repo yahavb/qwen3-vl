@@ -69,13 +69,9 @@ spec:
               # the plugin's code only: the image's SGLang, torch and Neuron SDK stay as shipped
               # one compile cache per plugin commit: the plugin refuses a cache built from other NKI kernel sources
               PLUGIN_SHA=$(git -C /tmp/sglang-neuron rev-parse --short HEAD)
-              # CACHE_TAG: reuse another commit's cache when no NKI kernel source changed between the two (checked here)
+              # CACHE_TAG: reuse another plugin commit's cache; the plugin itself refuses it if any kernel source (any file a
+              # kernel's imports reach, general_plugin.py included) differs (backend/compile_cache.py)
               CACHE_SHA=${CACHE_TAG:-$PLUGIN_SHA}
-              if [ "$CACHE_SHA" != "$PLUGIN_SHA" ]; then
-                git -C /tmp/sglang-neuron fetch -q --depth 50 origin "$PLUGIN_BRANCH" || true
-                CHANGED=$(git -C /tmp/sglang-neuron diff --name-only "$CACHE_SHA" HEAD -- sglang_neuron/nki sglang_neuron/ops sglang_neuron/megakernel '*kernel*' 2>&1 || echo "diff failed")
-                [ -n "$CHANGED" ] && { echo "PROVENANCE cache tag $CACHE_SHA refused (kernel sources differ: $CHANGED)"; CACHE_SHA=$PLUGIN_SHA; }
-              fi
               export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/sglang/$CACHE_SHA/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/sglang/$CACHE_SHA/hlo \
                 NKI_COMPILE_CACHE_URL=/cache/sglang/$CACHE_SHA/nki
               echo "PROVENANCE compile cache: /cache/sglang/$CACHE_SHA (plugin $PLUGIN_SHA)"
