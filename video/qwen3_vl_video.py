@@ -224,8 +224,8 @@ def _logits_local(model, hidden):
     v2 = logits.scatter(1, i1, float("-inf")).max(dim=-1, keepdim=True).values
     loc = torch.cat([v1, v2, (i1 + model.qv_lm_off).float()], dim=-1)  # [1, 3]; ids < 2^24: exact in fp32
     allv = fc.all_gather_tensor(loc, 0, torch.distributed.group.WORLD)  # [world, 3], rank order = vocab order
-    best = allv[:, 0].argmax()  # first max: the lowest vocab id on ties, as a global argmax
-    nxt = allv[best, 2].long().view(1, 1)
+    best = allv[:, 0].argmax().view(1, 1)  # first max: the lowest vocab id on ties, as a global argmax
+    nxt = allv[:, 2:3].gather(0, best).long()  # gather, not allv[best]: static shape (no unbacked symbol)
     top2 = torch.cat([allv[:, 0], allv[:, 1]]).topk(2).values
     return nxt, (top2[0] - top2[1]).view(1, 1)
 
