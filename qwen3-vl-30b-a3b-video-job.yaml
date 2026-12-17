@@ -62,20 +62,33 @@ spec:
                   V3) FLAGS="" ;;
                   V4) FLAGS="--compile --vision eager" ;;
                   V5) FLAGS="--compile --vision compile" ;;
+                  # P4 / P5: V4 / V5 under the runtime inspector's system profile (per-NEFF device time, host gaps)
+                  P4) FLAGS="--compile --vision eager" ;;
+                  P5) FLAGS="--compile --vision compile" ;;
                   *) echo "unknown rung $RUNG"; exit 1 ;;
                 esac
                 t_mark "rung $RUNG (load + compile + warmup + timed)"
                 echo "████ RUNG $RUNG  flags: $FLAGS ████"
-                torchrun --nproc_per_node="$TP_DEGREE" --master_port=29500 \
+                PROF_ENV=""
+                if [ "${RUNG:0:1}" = "P" ]; then
+                  SYSTRACE=/cache/video/profiles/${RUNG}_$(date +%Y%m%d-%H%M%S); mkdir -p "$SYSTRACE"; echo "PROFILE dir $SYSTRACE"
+                  PROF_ENV="NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_SYSTEM_PROFILE=1 NEURON_RT_INSPECT_DEVICE_PROFILE=0 NEURON_RT_INSPECT_OUTPUT_DIR=$SYSTRACE"
+                fi
+                env $PROF_ENV torchrun --nproc_per_node="$TP_DEGREE" --master_port=29500 \
                   video/run_qwen3_vl_moe_video.py $FLAGS --video "$VIDEO" --video-frames "$VIDEO_FRAMES" \
                   --max-new-tokens "$MAX_NEW_TOKENS" 2>&1 | tee "/tmp/results/rung_$RUNG.txt" \
                   || echo "████ RUNG $RUNG FAILED ████"
                 grep -E "^(Traceback|[A-Za-z]+Error)" "/tmp/results/rung_$RUNG.txt" | head -5 || true
+                if [ -n "$PROF_ENV" ]; then
+                  timeout 1800 neuron-explorer view -d "$SYSTRACE" --ignore-device-profile --output-format json \
+                    --output-file "$SYSTRACE/system.json" > "$SYSTRACE/view.log" 2>&1 || tail -3 "$SYSTRACE/view.log"
+                  python3 scripts/system_trace.py "$SYSTRACE/system.json" || true
+                fi
                 echo "████ RUNG $RUNG DONE ████"
               done
               t_mark ""
               echo "════════ RESULTS ════════"
-              grep -H "^SUMMARY\|^ANSWER\|^DETERMINISM\|^VISION CHECK\|^RUN CONFIG\|^LOAD" /tmp/results/rung_V*.txt 2>/dev/null || true
+              grep -H "^SUMMARY\|^ANSWER\|^DETERMINISM\|^VISION CHECK\|^RUN CONFIG\|^LOAD" /tmp/results/rung_*.txt 2>/dev/null || true
               python3 scripts/compare_rungs.py /tmp/results || true
               echo "════════ E2E TIMING ════════"
               python3 scripts/print_step_times.py "$STEP_TIMES" "$(( $(date +%s) - JOB_T0 ))"
