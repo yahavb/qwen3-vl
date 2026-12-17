@@ -132,10 +132,11 @@ else:
 
 
 def chain(h):
-    acc = torch.zeros_like(h, dtype=torch.float32)
+    # each layer reads the previous one's output (residual add, as in the decoder): a dependent chain, as in the
+    # model. Independent calls let the compiler overlap the kernels and hide their latency.
     for i in range(L):
-        acc = acc + attn(i, h).float().view(1, 1, H)
-    return acc
+        h = h + attn(i, h).view(1, 1, H).to(h.dtype)
+    return h
 
 
 f = torch.compile(chain, backend="neuron", fullgraph=True, dynamic=False)
