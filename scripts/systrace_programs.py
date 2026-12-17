@@ -83,3 +83,24 @@ for f in files:
         for k, v in g.iterrows():
             print(f"  {k[:50]:50s} exec={v['exec_ns'] / 1e6:8.3f} ms  {kind} n={v['n']:6.0f}  time={v['cc_ns'] / 1e6:8.3f} ms "
                   f"({100 * v['cc_ns'] / v['exec_ns']:.0f}%)")
+
+# samples, to see how collectives line up with executions (cores, clocks)
+for f in files:
+    if not f.endswith("SystemProfileEvents.parquet"):
+        continue
+    df = pq.read_table(f).to_pandas()
+    cols = ["name", "start_ts", "end_ts", "duration_ns", "nc_idx", "pcore_idx", "worker_gid", "thread_id", "extra_attributes_json"]
+    for kind in ("nc_exec_running", "cc_running", "cc_exec_barrier"):
+        s = df[df["name"] == kind]
+        print(f"SYSTRACE sample {kind}: n={len(s)} nc_idx={sorted(s['nc_idx'].dropna().unique().tolist())[:8]} "
+              f"pcore={sorted(s['pcore_idx'].dropna().unique().tolist())[:8]} ts=[{s['start_ts'].min()}, {s['start_ts'].max()}]")
+        for _, r in s.head(2).iterrows():
+            print("   ", {c: (str(r[c])[:160]) for c in cols})
+    ex = df[df["name"] == "nc_exec_running"]
+    cc = df[df["name"] == "cc_running"]
+    big = ex[ex["duration_ns"] > 40e6].head(3)
+    for _, e in big.iterrows():
+        inside = cc[(cc["start_ts"] >= e["start_ts"]) & (cc["start_ts"] < e["end_ts"])]
+        print(f"SYSTRACE prefill exec {e['duration_ns'] / 1e6:.2f} ms on nc {e['nc_idx']}/{e['pcore_idx']}: cc_running inside "
+              f"(any core) n={len(inside)} sum={inside['duration_ns'].sum() / 1e6:.2f} ms; per core "
+              f"{inside.groupby(['nc_idx', 'pcore_idx'])['duration_ns'].agg(['count', 'sum']).to_dict('index')}")
