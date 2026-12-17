@@ -3,9 +3,9 @@
 One process, one NeuronCore, no collectives, so the device profile works. A compiled graph runs L layers' attention,
 each with its own weights and K/V cache, for one decode token at cache position --pos. Two paths:
 
-  torch : what the model runs now (HF Qwen3VLMoeTextAttention math): q/k/v proj, q/k RMSNorm, RoPE, StaticCache
+  torch : what the model runs now (HF input RMSNorm + Qwen3VLMoeTextAttention math): input norm, q/k/v proj, q/k RMSNorm, RoPE, StaticCache
           index_copy, SDPA over the whole cache with a mask, o_proj.
-  nki   : nkilib attention_block_tkg, one fused kernel (QKV, q/k RMSNorm, RoPE, attention, in-kernel K/V cache
+  nki   : nkilib attention_block_tkg, one fused kernel (input RMSNorm, QKV, q/k RMSNorm, RoPE, attention, in-kernel K/V cache
           write, O proj), flat KV [1, kv_heads, S_max, d] = the StaticCache layout, in-kernel prior mask from pos_ids.
 
     python3 scripts/bench_attn_tkg.py --path nki [--layers 24] [--iters 50]
@@ -42,6 +42,7 @@ torch.manual_seed(0)
 bf = torch.bfloat16
 w_qkv = [(torch.randn(H, NQKV) * H ** -0.5).to(bf) for _ in range(L)]
 w_out = [(torch.randn(QH * D, H) * (QH * D) ** -0.5).to(bf) for _ in range(L)]
+g_x = [(1 + 0.1 * torch.randn(1, H)).to(bf) for _ in range(L)]
 g_q = [(1 + 0.1 * torch.randn(1, D)).to(bf) for _ in range(L)]
 g_k = [(1 + 0.1 * torch.randn(1, D)).to(bf) for _ in range(L)]
 k_host = [torch.randn(1, KH, S, D).to(bf) for _ in range(L)]
@@ -53,6 +54,7 @@ cos_host, sin_host = ang.cos(), ang.sin()  # [D/2]
 
 W_qkv = [w.to(dev) for w in w_qkv]
 W_out = [w.to(dev) for w in w_out]
+G_x = [g.to(dev) for g in g_x]
 G_q = [g.to(dev) for g in g_q]
 G_k = [g.to(dev) for g in g_k]
 Kc = [k.clone().to(dev) for k in k_host]
@@ -77,7 +79,7 @@ if args.path == "torch":
     mask = (torch.arange(S) <= POS).view(1, 1, 1, S).to(dev)
 
     def attn(i, h):
-        qkv = h @ W_qkv[i]
+        qkv = rms(h, G_x[i][0]) @ W_qkv[i]
         q = rms(qkv[..., : QH * D].view(1, 1, QH, D), G_q[i][0]).transpose(1, 2)
         k = rms(qkv[..., QH * D:(QH + KH) * D].view(1, 1, KH, D), G_k[i][0]).transpose(1, 2)
         v = qkv[..., (QH + KH) * D:].view(1, 1, KH, D).transpose(1, 2)
@@ -90,12 +92,12 @@ else:
     import nki
     from torch_neuronx.nki_hop import wrap_nki
 
-    def _kernel(X, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out):
+    def _kernel(X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out):
         from nkilib.core.utils.common_types import QuantizationType
         from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
 
         return attention_block_tkg(
-            X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=False, rmsnorm_X_eps=None, rmsnorm_X_gamma=None,
+            X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=True, rmsnorm_X_eps=EPS, rmsnorm_X_gamma=g_x,
             W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
             input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=EPS,
             rmsnorm_QK_pre_rope_W_Q=g_q, rmsnorm_QK_pre_rope_W_K=g_k, cos=cos, sin=sin, rope_contiguous_layout=True,
@@ -104,7 +106,7 @@ else:
             V_cache=V_cache, attention_mask=mask, sink=None, update_cache=True, kv_cache_update_idx=idx,
             W_out=W_out, bias_out=None, quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None,
             input_dequant_scale_out=None, transposed_out=False, out_in_sb=False, softmax_scale=SCALE,
-            pos_ids=pos_ids)
+            pos_ids=pos_ids, S_ctx=S)
 
     kern = wrap_nki(nki.jit(_kernel))[int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))]
     cos_k = cos_host.view(D // 2, 1, 1).to(bf).to(dev)
@@ -114,7 +116,7 @@ else:
     idx = torch.tensor([[POS]], dtype=torch.int32).to(torch.uint32).to(dev) if hasattr(torch, "uint32") else None
 
     def attn(i, h):
-        out = kern(h, W_qkv[i], G_q[i], G_k[i], cos_k, sin_k, Kc[i], Vc[i], amask, pos_ids, idx, W_out[i])
+        out = kern(h, G_x[i], W_qkv[i], G_q[i], G_k[i], cos_k, sin_k, Kc[i], Vc[i], amask, pos_ids, idx, W_out[i])
         return out[0] if isinstance(out, (tuple, list)) else out
 
 
@@ -150,7 +152,7 @@ print(f"BENCH attn_tkg [{args.path}] H={H} qh={QH} kvh={KH} d={D} S={S} pos={POS
 o_dev = attn(0, x).float().cpu().view(H)
 k_dev, v_dev = Kc[0][0, :, POS].float().cpu(), Vc[0][0, :, POS].float().cpu()
 xf = x_host.float().view(H)
-qkv = xf @ w_qkv[0].float()
+qkv = rms(xf, g_x[0][0].float()) @ w_qkv[0].float()
 q = rms(qkv[: QH * D].view(QH, D), g_q[0][0].float())
 k = rms(qkv[QH * D:(QH + KH) * D].view(KH, D), g_k[0][0].float())
 v = qkv[(QH + KH) * D:].view(KH, D)

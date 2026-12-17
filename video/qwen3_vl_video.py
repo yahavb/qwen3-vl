@@ -457,17 +457,18 @@ def check_nki_experts(model, n_layers=3, rows=1):
 
 
 # ---------------------------------------------------------------- decode attention: nkilib attention_block_tkg
-# One fused kernel per layer for the decode token (the text track's vLLM decode path): QKV projection, q/k RMSNorm,
+# One fused kernel per layer for the decode token (the text track's vLLM decode path): the layer's input RMSNorm
+# (input_layernorm is then the identity on the decode graph; the residual still takes the un-normed input), QKV projection, q/k RMSNorm,
 # RoPE, attention over the StaticCache (flat KV [1, kv_heads, S_max, d], the prior mask built in-kernel from the
 # text position), the new K/V row written into the cache inside the kernel, O projection. The prefill keeps HF's path.
 
 
-def _attn_tkg(X, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out, eps, scale):
+def _attn_tkg(X, g_x, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx, W_out, eps, scale):
     from nkilib.core.utils.common_types import QuantizationType
     from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
 
     return attention_block_tkg(
-        X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=False, rmsnorm_X_eps=None, rmsnorm_X_gamma=None,
+        X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=True, rmsnorm_X_eps=eps, rmsnorm_X_gamma=g_x,
         W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
         input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=eps,
         rmsnorm_QK_pre_rope_W_Q=g_q, rmsnorm_QK_pre_rope_W_K=g_k, cos=cos, sin=sin, rope_contiguous_layout=True,
@@ -475,7 +476,8 @@ def _attn_tkg(X, W_qkv, g_q, g_k, cos, sin, K_cache, V_cache, mask, pos_ids, idx
         rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False, active_blocks_table=None, K_cache=K_cache,
         V_cache=V_cache, attention_mask=mask, sink=None, update_cache=True, kv_cache_update_idx=idx,
         W_out=W_out, bias_out=None, quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None,
-        input_dequant_scale_out=None, transposed_out=False, out_in_sb=False, softmax_scale=scale, pos_ids=pos_ids)
+        input_dequant_scale_out=None, transposed_out=False, out_in_sb=False, softmax_scale=scale, pos_ids=pos_ids,
+        S_ctx=K_cache.shape[2])
 
 
 def _attn_tkg_kernel():
@@ -498,6 +500,9 @@ def to_tkg_attention(model):
         a.nk_wqkv = torch.cat([_local(a.q_proj.weight).t(), _local(a.k_proj.weight).t(), _local(a.v_proj.weight).t()],
                               dim=1).contiguous()
         a.nk_wout = _local(a.o_proj.weight).t().contiguous()
+        a.nk_gx = layer.input_layernorm.weight.view(1, -1)
+        a.nk_eps_x = layer.input_layernorm.variance_epsilon
+        layer.input_layernorm.forward = _decode_identity_norm_forward.__get__(layer.input_layernorm)
         a.nk_gq = a.q_norm.weight.view(1, -1)
         a.nk_gk = a.k_norm.weight.view(1, -1)
         a.nk_heads = _local(a.q_proj.weight).shape[0] // a.head_dim
@@ -506,15 +511,23 @@ def to_tkg_attention(model):
         a.forward = _tkg_attention_forward.__get__(a)
 
 
+def _decode_identity_norm_forward(self, hidden_states):
+    """input_layernorm: identity on the decode graph (attention_block_tkg applies it), stock elsewhere."""
+    if _is_decode(hidden_states.reshape(-1, hidden_states.shape[-1])) and hidden_states.shape[1] == 1:
+        return hidden_states
+    return type(self).forward(self, hidden_states)
+
+
 def _attn_tkg_local(self, hidden_states, cos, sin, text_pos, k_cache, v_cache):
-    """This rank's partial attention output [1, 1, H] (before the all-reduce); writes K/V at text_pos in place."""
+    """This rank's partial attention output [1, 1, H] (before the all-reduce) for the UN-normed hidden state (the
+    input RMSNorm runs in the kernel); writes K/V at text_pos in place."""
     half = self.head_dim // 2
     cos_k = cos[..., :half].reshape(1, 1, half).permute(2, 0, 1).contiguous().to(hidden_states.dtype)
     sin_k = sin[..., :half].reshape(1, 1, half).permute(2, 0, 1).contiguous().to(hidden_states.dtype)
     pos = text_pos.reshape(1, 1)
-    out = _attn_tkg_kernel()(hidden_states.reshape(1, 1, -1), self.nk_wqkv, self.nk_gq, self.nk_gk, cos_k, sin_k,
+    out = _attn_tkg_kernel()(hidden_states.reshape(1, 1, -1), self.nk_gx, self.nk_wqkv, self.nk_gq, self.nk_gk, cos_k, sin_k,
                              k_cache, v_cache, self.nk_mask, pos.to(torch.float32), pos.to(torch.uint32),
-                             self.nk_wout, self.q_norm.variance_epsilon, self.scaling)
+                             self.nk_wout, eps=self.nk_eps_x, scale=self.scaling)
     out = out[0] if isinstance(out, (tuple, list)) else out
     return out.reshape(1, 1, -1)
 
@@ -555,9 +568,10 @@ def check_tkg_attention(model, max_len, pos, n_layers=3):
         o = _attn_tkg_local(a, x, cos, sin, tp, kc, vc).float().cpu()
         # reference: HF's own modules on the same input
         shp = (1, 1, -1, a.head_dim)
-        q = a.q_norm(F.linear(x, _local(a.q_proj.weight)).view(shp)).transpose(1, 2)
-        k = a.k_norm(F.linear(x, _local(a.k_proj.weight)).view(shp)).transpose(1, 2)
-        v = F.linear(x, _local(a.v_proj.weight)).view(shp).transpose(1, 2)
+        xn = type(layer.input_layernorm).forward(layer.input_layernorm, x)
+        q = a.q_norm(F.linear(xn, _local(a.q_proj.weight)).view(shp)).transpose(1, 2)
+        k = a.k_norm(F.linear(xn, _local(a.k_proj.weight)).view(shp)).transpose(1, 2)
+        v = F.linear(xn, _local(a.v_proj.weight)).view(shp).transpose(1, 2)
         q, k = m.apply_rotary_pos_emb(q, k, cos, sin)
         k0[:, :, pos], v0[:, :, pos] = k[:, :, 0], v[:, :, 0]
         grp = q.shape[1] // kvh
