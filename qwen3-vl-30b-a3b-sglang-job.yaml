@@ -2,7 +2,7 @@
 # Qwen3VLMoeForConditionalGeneration's language model is Qwen3-30B-A3B's, so the fork branch
 # (yahavb/sglang-neuron qwen3-vl-moe-text) serves it with sglang-neuron's Qwen3-MoE graphs, reading the
 # checkpoint's model.language_model keys and fused expert tensors; --language-model-only refuses media.
-# Layout: the Qwen3-MoE recipe's validated one, TP4 EP4 on one device (s-lnc2, LNC2).
+# Layout: TP4 on one device (s-lnc2, LNC2), experts unsplit by EP so the decode reads only the selected ones.
 # Flow: matmul health check -> clone this repo + the branch -> install the branch -> download weights (node cache)
 # -> sglang.launch_server on 127.0.0.1 (compile + warm every graph) -> text client -> GSM8K -> stop.
 #
@@ -143,7 +143,7 @@ spec:
             - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
             - {name: SERVED_NAME, value: "Qwen3-VL-30B-A3B"}
             - {name: TP_DEGREE, value: "4"}
-            - {name: EP_DEGREE, value: "4"}
+            - {name: EP_DEGREE, value: "1"}
             - {name: CONTEXT_LENGTH, value: "4096"}
             - {name: CHUNK, value: "2048"}
             # one request at a time: one decode graph per context tier, short compile
@@ -151,6 +151,9 @@ spec:
             - {name: MAX_TOTAL_TOKENS, value: "16384"}
             - {name: MEM_FRACTION, value: "0.8"}
             - {name: EXTRA_SERVER_ARGS, value: ""}
+            # decode experts in moe_tkg selective mode: each token reads its 8 experts, not all 128 (needs EP 1).
+            # trn2 TP4: 22.09 -> 83.44 tok/s, TTFT 0.176 -> 0.121 s, GSM8K-100 0.98
+            - {name: QWEN3_VL_MOE_SELECTIVE_DECODE, value: "1"}
             - {name: CLIENT_RUNS, value: "4"}
             - {name: RUN_GSM8K, value: "1"}
             - {name: GSM8K_N, value: "100"}
