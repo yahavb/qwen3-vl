@@ -164,7 +164,7 @@ spec:
             - {name: BRANCH, value: "main"}
             - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
             - {name: PLUGIN_BRANCH, value: "qwen3-vl-moe-text"}
-            - {name: PLUGIN_REF, value: "6474cc3"}
+            - {name: PLUGIN_REF, value: "969520e"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
             - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
@@ -172,6 +172,9 @@ spec:
             # gate/up matmuls in 4 Tensor Engine column tiles, only in the 16-row decode graph (QWEN3_VL_MOE_GU_COLTILE_MIN_T, default 16):
             # decode step 12.55 vs 12.84 ms at 13 streams; the 8-row and 1-row graphs are unchanged. GSM8K 0.970, answers identical.
             - {name: QWEN3_VL_MOE_GU_COLTILE, value: "1"}
+            # each token's MoE down sum goes from PSUM straight to its HBM output row (no PE transposes, no transpose_store):
+            # trn3 TP16 step 4.43/8.92/12.55 -> 4.17/8.48/11.89 ms at 1/6/13 streams, GSM8K-100 0.970 (same answers)
+            - {name: QWEN3_VL_MOE_DOWN_ROWSTORE, value: "1"}
             - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
             - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}

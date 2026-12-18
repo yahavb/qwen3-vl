@@ -168,6 +168,9 @@ spec:
             - {name: QWEN3_VL_MOE_DOWN_LOAD_SCALAR, value: "1"}
             # gate/up column tiles in the 16-row decode graph only (see the traffic job)
             - {name: QWEN3_VL_MOE_GU_COLTILE, value: "1"}
+            # each token's MoE down sum goes from PSUM straight to its HBM output row (no PE transposes, no transpose_store):
+            # trn3 TP16 step 4.43/8.92/12.55 -> 4.17/8.48/11.89 ms at 1/6/13 streams, GSM8K-100 0.970 (same answers)
+            - {name: QWEN3_VL_MOE_DOWN_ROWSTORE, value: "1"}
             - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
             - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
