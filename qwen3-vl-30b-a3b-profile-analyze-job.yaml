@@ -43,6 +43,29 @@ spec:
                 grep -E "error" /tmp/pq_all.log | head -3
                 python3 scripts/pq_wall.py /tmp/pq_all || true
               fi
+              # PQ_EACH_RANK=1: every serve_rank<r> directory's own ntff (largest non-barrier NEFF of that rank), wall and
+              # waits and the PQK_FILE kernel spans per rank, then exit (rank skew at the collectives)
+              if [ -n "${PQ_EACH_RANK:-}" ]; then
+                for RD in $(find /tmp/prof -maxdepth 1 -type d -name 'serve_rank*' | sort); do
+                  RN=$(find "$RD" -name '*.ntff' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
+                  RF=$(find "$RD" -name '*.neff' ! -name 'barrier*' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2)
+                  [ -n "$RN" ] && [ -n "$RF" ] || continue
+                  OUT=/tmp/pqr_$(basename "$RD"); echo "PQR rank $(basename "$RD"): $RF + $RN"
+                  timeout 2400 neuron-explorer view -n "$RF" -s "$RN" --output-format parquet --output-file $OUT \
+                    --ignore-instruction-hierarchy --ignore-event-trace > $OUT.log 2>&1 &
+                  PQ=$!
+                  for k in $(seq 1 450); do
+                    sleep 5
+                    [ -f $OUT/Instruction.parquet ] && python3 -c "import pyarrow.parquet as p; assert p.read_table('$OUT/Instruction.parquet').num_rows > 0" 2>/dev/null && break
+                    kill -0 $PQ 2>/dev/null || break
+                  done
+                  sleep 20; kill $PQ 2>/dev/null || true
+                  python3 scripts/pq_wall.py $OUT 2>&1 | grep -E "PQW wall|moe_lowc|collective only|attention_tkg|idle" | sed "s/^/PQR $(basename "$RD") /" || true
+                  python3 scripts/pq_wait.py $OUT 2>&1 | grep -E "^PQX (compute|dma|collective|exposed) " | sed "s/^/PQR $(basename "$RD") /" || true
+                  PQK_FILE="${PQK_FILE:-moe_lowc}" python3 scripts/pq_kspan.py $OUT 2>&1 | grep -E "PQK (exec|spans)" | sed "s/^/PQR $(basename "$RD") /" || true
+                done
+                echo "════════ ANALYZE DONE ════════"; exit 0
+              fi
               # a session ntff can hold several graphs: try each non-barrier NEFF (largest first, PQ_NEFFS of them)
               # and attribute every one the ntff accepts; a mismatch fails at load in seconds
               i=0
