@@ -26,6 +26,10 @@ p.add_argument("--max-new-tokens", type=int, default=512)
 p.add_argument("--parallel", type=int, default=8)
 p.add_argument("--data", default="/tmp/gsm8k_test.jsonl")
 p.add_argument("--label", default="")
+p.add_argument("--margins", action="store_true",
+               help="send to SGLang's native /generate with output logprobs (server needs SGLANG_NEURON_MAX_TOP_LOGPROBS"
+                    ">=2 on Neuron) and print MARGINS lines: per question the output token ids, the runner-up ids and "
+                    "top-1 minus top-2 logprob per position, gzip+base64, for scripts/gsm8k_margins.py")
 args = p.parse_args()
 
 if not os.path.exists(args.data):
@@ -52,7 +56,29 @@ shots = "".join(example(i, True) + "\n\n" for i in range(args.num_shots))
 labels = [value(lines[i]["answer"]) for i in range(args.num_questions)]
 
 
+def ask_generate(i):
+    body = {"text": shots + example(i, False), "return_logprob": True, "top_logprobs_num": 2,
+            "sampling_params": {"max_new_tokens": args.max_new_tokens, "temperature": 0.0,
+                                "stop": ["Question", "Assistant:", "<|separator|>"]}}
+    req = urllib.request.Request(f"{args.url}/generate", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=3600) as r:
+        d = json.loads(r.read())
+    m = d["meta_info"]
+    ids = [t[1] for t in m["output_token_logprobs"]]
+    tops = m["output_top_logprobs"]
+    alt = [t[1][1] if len(t) > 1 else -1 for t in tops]
+    gap = [round(t[0][0] - t[1][0], 4) if len(t) > 1 else None for t in tops]
+    margins[i] = {"ids": ids, "alt": alt, "gap": gap}
+    return d["text"], int(m.get("completion_tokens", 0)), int(m.get("prompt_tokens", 0))
+
+
+margins = {}
+
+
 def ask(i):
+    if args.margins:
+        return ask_generate(i)
     body = {"model": args.model, "prompt": shots + example(i, False), "max_tokens": args.max_new_tokens,
             "temperature": 0.0, "stop": ["Question", "Assistant:", "<|separator|>"]}
     req = urllib.request.Request(f"{args.url}/v1/completions", data=json.dumps(body).encode(),
@@ -77,3 +103,11 @@ print(f"Invalid: {invalid:.3f}")
 print(f"Latency: {latency:.3f} s")
 print(f"Output throughput: {tokens / latency:.3f} token/s")
 print("GSM8K_PREDS", json.dumps(preds))
+if args.margins:
+    import base64
+    import gzip
+
+    blob = base64.b64encode(gzip.compress(json.dumps([margins[i] for i in range(len(labels))]).encode())).decode()
+    for k in range(0, len(blob), 8000):
+        print(f"MARGINS {k // 8000} {blob[k:k + 8000]}")
+    print(f"MARGINS END {-(-len(blob) // 8000)}")
