@@ -66,6 +66,7 @@ spec:
                 PQW_LINES="${PQW_LINES:-sglang_model.py,model.py}" python3 scripts/pq_wall.py $OUT || tail -5 /tmp/pq_$i.log
                 [ -n "${PQS_LINES:-}" ] && { PQS_LINES="$PQS_LINES" python3 scripts/pq_sem.py $OUT || true; }
                 python3 scripts/pq_wait.py $OUT || true
+                PQK_FILE="${PQK_FILE:-moe_lowc}" python3 scripts/pq_kspan.py $OUT || true
               done
               for S in $(find /tmp/prof -name ntrace.pb -printf '%h\n'); do
                 echo "SYSTRACE session $S"
