@@ -206,6 +206,9 @@ spec:
             # the decode's post-attention norm + router + routed experts in one moe_block_tkg call per layer
             # trn2 TP4: 83.44 -> 110.89 tok/s, GSM8K-100 0.97
             - {name: QWEN3_VL_MOE_FUSED_DECODE, value: "1"}
+            # decode batches of 8..16 tokens run moe_lowc_bf16 (each distinct expert loaded once for all tokens):
+            # trn3 TP16 13 streams 71.4 -> 95.8 tok/s a stream; batched gate answers score as the old path's (fp32 CPU)
+            - {name: QWEN3_VL_MOE_LOWC_DECODE, value: "1"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
             - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
