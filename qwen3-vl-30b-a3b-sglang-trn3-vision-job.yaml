@@ -110,6 +110,12 @@ spec:
               mkdir -p /cache/reference && cp /tmp/gate_sglang.json "/cache/reference/gate_${PLUGIN_SHA}.json" && \
                 cp /tmp/gate_sglang.json /cache/reference/gate_latest.json && echo "GATE dump: /cache/reference/gate_${PLUGIN_SHA}.json"
               grep -E "vision tower: [0-9.]+ ms" /tmp/sglang_server.log | tail -5 || true
+              # GATE_BATCH=<n>: the gate prompt as n identical concurrent greedy requests, each against the 1-stream answer
+              if [ -n "${GATE_BATCH:-}" ]; then
+                python3 scripts/sglang_vision_client.py gate-batch --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                  --max-tokens "$GATE_TOKENS" --concurrency "$GATE_BATCH" --dump /tmp/gate_batch.json || echo "GATEBATCH FAILED"
+                mkdir -p /cache/reference && cp /tmp/gate_batch.json "/cache/reference/gate_batch_${PLUGIN_SHA}_lowc${QWEN3_VL_MOE_LOWC_DECODE:-0}.json" || true
+              fi
               t_mark "bench: image C=$BENCH_C"
               echo "════════ BENCH (image) ════════"
               python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
@@ -225,6 +231,7 @@ spec:
             - {name: SGLANG_NEURON_HOST_TRACE_SPANS, value: "sglang_neuron.models.qwen3_vl_moe.vision.VisionEncoder.run,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.build_model_inputs,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.run_prefill"}
             - {name: GATE_TOKENS, value: "128"}
             - {name: BENCH_C, value: "1 6 13"}
+            - {name: GATE_BATCH, value: ""}
             - {name: BENCH_REQUESTS, value: "8"}
             - {name: BENCH_TOKENS, value: "256"}
             # the CPU reference runs in its own CPU-only job (no Neuron devices held); 1 runs it here after the server

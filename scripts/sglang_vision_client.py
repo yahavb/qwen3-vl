@@ -12,6 +12,7 @@
     python scripts/sglang_vision_client.py bench --concurrency 1 6 13 --requests 3 --max-tokens 256
 """
 import argparse
+import concurrent.futures
 import itertools
 import json
 import os
@@ -25,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vision_prompt  # noqa: E402
 
 p = argparse.ArgumentParser()
-p.add_argument("mode", choices=["gate", "bench", "compare"])
+p.add_argument("mode", choices=["gate", "gate-batch", "bench", "compare"])
 p.add_argument("--url", default="http://127.0.0.1:30000")
 p.add_argument("--model", default="Qwen3-VL-30B-A3B")
 p.add_argument("--max-tokens", type=int, default=None)
@@ -142,6 +143,29 @@ def gate():
     return 0 if ok else 1
 
 
+def gate_batch():
+    """The gate prompt alone (prefix cache flushed), then --concurrency[0] identical greedy requests at once (decode
+    batches of that size), each answer compared with the alone one. Not gating: a near-tie may flip under batching."""
+    n = args.concurrency[0]
+    flush_cache()
+    alone = ask(args.max_tokens or 128)
+    flush_cache()
+    with concurrent.futures.ThreadPoolExecutor(n) as ex:
+        batch = list(ex.map(lambda _: ask(args.max_tokens or 128), range(n)))
+    same = 0
+    for i, r in enumerate(batch):
+        idx, x, y = first_difference(alone["answer"], r["answer"])
+        same += idx is None
+        print(f"GATEBATCH {args.label} request {i}: " + ("identical" if idx is None else
+                                                          f"differ at word {idx}: alone {x!r}, batched {y!r}"))
+    print(f"   alone answer: {alone['answer']!r}")
+    print(f"GATEBATCH {args.label} C={n}: {same}/{n} identical to the 1-stream answer, "
+          f"{len({r['answer'] for r in batch})} distinct batched answers")
+    if args.dump:
+        json.dump({"alone": alone, "batch": batch}, open(args.dump, "w"), indent=1)
+    return 0
+
+
 def bench():
     max_tokens = args.max_tokens or 256
     with_image = not args.text_only
@@ -189,4 +213,4 @@ def compare():
     return 1
 
 
-sys.exit({"gate": gate, "bench": bench, "compare": compare}[args.mode]())
+sys.exit({"gate": gate, "gate-batch": gate_batch, "bench": bench, "compare": compare}[args.mode]())
