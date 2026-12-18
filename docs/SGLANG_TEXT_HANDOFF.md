@@ -75,7 +75,7 @@ All of these are set in the traffic job. Values are as set there.
   - GSM8K-500 at 8 in parallel gives identical answers run to run, so any change in answers is a real change. This is the strict gate.
   - At 16 in parallel, two runs of the same code differ by about 12 answers.
   - Batch size alone changes some bf16 answers.
-- GSM8K prompts are at most 934 tokens, so they never reach the 1,280 or 1,400 rungs. For prefill ladder changes, use GSM8K-500 with 8 worked examples per prompt, about 1.1–1.4k tokens, and compare answers with and without the change.
+- GSM8K prompts are at most 934 tokens, so they never reach the 1,280 or 1,400 rungs. For prefill ladder changes, run GSM8K-500 with `--num-shots` set so prompts land in the rung under test. Each worked example is about 176 tokens: 6 gives about 1.1–1.25k tokens, 8 gives 1.5–1.6k. Turn the prefix cache off (`--disable-radix-cache`), or the shared examples are served from cache and only each 80–100-token question is prefilled. Compare answers with and without the change.
 
 ## Tried and dropped (don't redo)
 
@@ -100,7 +100,8 @@ All of these are set in the traffic job. Values are as set there.
   - building the token-to-expert map in torch (first token 1.9 s);
   - a separate buffer per expert in that map;
   - running o_proj straight from the per-head attention output;
-  - writing all-reduced rows back in place.
+  - writing all-reduced rows back in place;
+  - splitting each prefill all-reduce into 2 or 4 parts (plugin branch `q3vl-arsplit`, `QWEN3_VL_PREFILL_AR_SPLIT`). Two parts gained 1–2 ms over the 1,408-row setup, but nothing on top of the 1,280 rung: 0.127 / 0.093 s against 0.126–0.127 / 0.091–0.092 s on node 59. Four parts was slower, 0.132 / 0.096 s.
 - fp8 experts (branch `q3vl-fp8`, plugin 7d48298): 7.14 / 10.72 ms at 6 / 13 streams, but no gain at 1 stream. Off by user decision.
 
 ## Where the time goes now
@@ -110,8 +111,7 @@ All of these are set in the traffic job. Values are as set there.
 
 ## In flight when this was written
 
-- Split each prefill all-reduce into two halves to overlap compute: 1–2 ms gain on two nodes. A four-part split and a run combined with the 1,280 rung are under test.
-- The long-prompt accuracy gate for the 1,280 rung is running. If any answer differs, `bf900ee` gets reverted.
+- The long-prompt accuracy gate for the 1,280 rung is running: GSM8K-500 at 8 parallel, 6 worked examples per prompt (about 1.1–1.25k tokens), prefix cache off. It compares the ladder with and without the rung. If any answer differs, `bf900ee` gets reverted.
 - Speculative decoding is at the study stage. The plan is to reuse SGLang core's spec-decoding loop, likely with a Qwen3-0.6B draft. The plugin adds only the Neuron parts: verify graphs for k+1 tokens per row, the draft graphs, and KV cache handling for those shapes. This is the one path that could close most of the decode gap at 13 streams.
 
 A good pause point is once the split all-reduce and the 1,280 rung check either ship or are dropped. At that point the branch head and the traffic job together are the port target.
