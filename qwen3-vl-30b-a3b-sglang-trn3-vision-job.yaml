@@ -242,6 +242,18 @@ spec:
             # residual stream row-sharded in prefill (reduce-scatter/all-gather); same CPU-reference score as off.
             # Both on, clean pair: image first token 130 -> 109 ms, text 89 -> 71 ms
             - {name: QWEN3_VL_PREFILL_SP, value: "1"}
+            # image first token, one server at a time on one node (control, candidate, control): 104 / 98 / 108 ms,
+            # text unchanged, same gate answer; all four below together.
+            # the PNG decoder that QWEN3_VL_FAST_PNG uses (5.9 ms for the gate image against 11.5 for PIL)
+            - {name: EXTRA_PIP, value: "imagecodecs"}
+            # the tokenizer decodes PNG with imagecodecs (pyspng as a fallback) instead of PIL
+            - {name: QWEN3_VL_FAST_PNG, value: "1"}
+            # the tokenizer sends uint8 patches (4x fewer bytes); the vision tower normalizes them on device, bit-exact
+            - {name: QWEN3_VL_PIXELS_U8, value: "1"}
+            # images of an already-seen size skip the HF image processor
+            - {name: QWEN3_VL_PIXELS_U8_DIRECT, value: "1"}
+            # the vision tower runs when the request reaches the scheduler, before its prefill is scheduled
+            - {name: QWEN3_VL_VISION_EARLY, value: "1"}
             # 1 logs each vision tower call's time with a device sync before the prefill: costs ~3 ms of image first
             # token (127 vs 124 ms paired), so off
             - {name: QWEN3_VL_VISION_TIMING, value: "0"}
