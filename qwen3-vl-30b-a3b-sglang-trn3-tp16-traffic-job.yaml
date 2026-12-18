@@ -65,12 +65,12 @@ spec:
                 T_NAME="$1"; T_START=$now
               }
               t_mark "git clone"
-              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              cd /tmp && for i in 1 2 3 4 5; do git clone -q -b "$BRANCH" "$REPO_URL" repo && break; echo "git clone failed (try $i of 5)"; sleep 10; done; cd repo
               GIT_SHA=$(git rev-parse HEAD)
               echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $GIT_SHA — $(git log -1 --pretty=%s)"
 
               t_mark "clone + install sglang-neuron branch"
-              git clone -q -b "$PLUGIN_BRANCH" "$PLUGIN_REPO" /tmp/sglang-neuron
+              for i in 1 2 3 4 5; do git clone -q -b "$PLUGIN_BRANCH" "$PLUGIN_REPO" /tmp/sglang-neuron && break; echo "git clone failed (try $i of 5)"; sleep 10; done
               [ -n "${PLUGIN_REF:-}" ] && git -C /tmp/sglang-neuron checkout -q "$PLUGIN_REF"
               echo "PROVENANCE sglang-neuron: $PLUGIN_REPO branch $PLUGIN_BRANCH commit $(git -C /tmp/sglang-neuron rev-parse HEAD) — $(git -C /tmp/sglang-neuron log -1 --pretty=%s)"
               python3 -c 'import importlib.metadata as m; print("PROVENANCE before:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "neuronx-cc", "transformers")})' || true
