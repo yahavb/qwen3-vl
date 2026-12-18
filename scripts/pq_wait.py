@@ -20,6 +20,11 @@ kind = np.where(op == "EVENT_SEMAPHORE", 2,
 df["kind"] = kind
 src = df["nki_source_location"].fillna("").astype(str)
 df["line"] = [s.split("/")[-1] if s else "op:" + o for s, o in zip(src, op)]
+hlo = df["hlo_name"].fillna("").astype(str) if "hlo_name" in df.columns else src
+df["file"] = [s.split("/")[-1].split(":")[0] if s else ("hlo:" + h.split("=")[0].strip().lstrip("%").split(".")[0]
+              if h else "op:" + o) for s, h, o in zip(src, hlo, op)]
+comp_by = {}
+gaps = {}
 cc = None
 if "CcOp" in files:
     c = pq.read_table(files["CcOp"]).to_pandas()
@@ -42,6 +47,36 @@ for x in sorted(df["execution_index"].unique()):
         if e > t0 and s < t1:
             ccm[max(0, (s - t0) // BIN):min(nb, (e - t0) // BIN + 1)] = True
     comp = occ[0]
+    # compute bins by the file of the compute instruction covering the bin (first one wins)
+    cfile = np.full(nb, "", dtype=object)
+    last_end = np.full(nb, "", dtype=object)
+    gc = g[g["kind"] == 0]
+    for s, e, f in zip(gc["start_ts"].astype(np.int64), gc["end_ts"].astype(np.int64), gc["file"]):
+        a, b = (s - t0) // BIN, (e - t0) // BIN + 1
+        seg = cfile[a:b]
+        seg[seg == ""] = f
+    for f in np.unique(cfile[comp]):
+        comp_by.setdefault(f, []).append(int((cfile == f).sum()))
+    # gaps with no instruction at all: charged to (file of the last instruction to end before, file of the next)
+    anyi = occ.any(0)
+    order = g.sort_values("start_ts")
+    starts = order["start_ts"].astype(np.int64).to_numpy(); files_s = order["file"].to_numpy()
+    ends_sorted = g.sort_values("end_ts"); ends = ends_sorted["end_ts"].astype(np.int64).to_numpy()
+    files_e = ends_sorted["file"].to_numpy()
+    i = 0
+    while i < nb:
+        if anyi[i] or ccm[i]:
+            i += 1
+            continue
+        j = i
+        while j < nb and not anyi[j] and not ccm[j]:
+            j += 1
+        ts = t0 + i * BIN
+        k = np.searchsorted(ends, ts, side="right") - 1
+        m = np.searchsorted(starts, t0 + j * BIN, side="left")
+        key = (files_e[k] if k >= 0 else "(start)", files_s[m] if m < len(starts) else "(end)")
+        gaps.setdefault(key, []).append(j - i)
+        i = j
     dma = ~comp & occ[1]
     coll = ~comp & ~occ[1] & ccm
     wait = ~comp & ~occ[1] & ~ccm
@@ -57,5 +92,9 @@ for x in sorted(df["execution_index"].unique()):
 n = len(tot["compute"])
 for k, v in tot.items():
     print(f"PQX {k:20s} {np.median(v) * BIN / 1e6:7.3f} ms a step (median of {n})")
-for ln, v in sorted(lines.items(), key=lambda kv: -sum(kv[1]))[:25]:
+for f, v in sorted(comp_by.items(), key=lambda kv: -sum(kv[1]))[:25]:
+    print(f"PQX compute {f:45s} {sum(v) / n * BIN / 1e3:8.1f} us a step")
+for (a, b), v in sorted(gaps.items(), key=lambda kv: -sum(kv[1]))[:15]:
+    print(f"PQX gap {a} -> {b}: {sum(v) / n * BIN / 1e3:.1f} us a step in {len(v) // n} gaps")
+for ln, v in sorted(lines.items(), key=lambda kv: -sum(kv[1]))[:12]:
     print(f"PQX wait {ln:50s} {sum(v) / n * BIN / 1e6:7.3f} ms a step")
