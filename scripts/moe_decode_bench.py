@@ -39,20 +39,20 @@ from sglang_neuron.backend import stack
 from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_FALLBACK
 from sglang_neuron.models.qwen3_vl_moe import selective
-from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16
+from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16, pack_expert_weights
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
 dev = torch.device("neuron", 0)
 LOWC = wrap_nki(moe_lowc_bf16)[get_logical_nc_config()]
 
 
-def served(x, gamma, rw, gu, dn):
+def served(x, gamma, rw, gu, dn, wpk):
     return selective.fused_moe_block(x, gamma=gamma, eps=EPS, router_weight_t=rw, gate_up=gu, down=dn, top_k=K,
                                      norm_topk_prob=True)
 
 
-def lowc(x, gamma, rw, gu, dn):
-    return LOWC(x, gamma.reshape(1, -1), rw, gu, dn, eps=EPS)
+def lowc(x, gamma, rw, gu, dn, wpk):
+    return LOWC(x, gamma.reshape(1, -1), rw, wpk, eps=EPS)
 
 
 FN = {"served": served, "lowc": lowc}
@@ -63,7 +63,7 @@ def layer_weights(g):
     rw = (torch.randn(H, E, generator=g) * 0.05).to(torch.bfloat16)  # router [H, E] (served layout)
     gu = (torch.randn(E, H, 2, I, generator=g) * 0.02).to(torch.bfloat16)
     dn = (torch.randn(E, I, H, generator=g) * 0.02).to(torch.bfloat16)
-    return [gamma, rw, gu, dn]
+    return [gamma, rw, gu, dn, pack_expert_weights(gu, dn)]  # lowc reads the packed copy
 
 
 def reference(x, gamma, rw, gu, dn, scale_late=False):
@@ -89,6 +89,9 @@ def reference(x, gamma, rw, gu, dn, scale_late=False):
     return out, idx
 
 
+NW = 5  # tensors a layer
+
+
 def rel_rms(a, b):
     return float((a.float() - b.float()).pow(2).mean().sqrt() / b.float().pow(2).mean().sqrt())
 
@@ -99,7 +102,7 @@ def make(kern, n):
     def run(x, *ws):
         h = x
         for i in range(n):
-            out = f(h, *ws[4 * i:4 * i + 4])
+            out = f(h, *ws[NW * i:NW * (i + 1)])
             h = out.to(torch.bfloat16)
         return out
     return run
@@ -127,7 +130,7 @@ for T in TOKENS:
     outs, res = {}, {}
     for kern in KERNELS:
         for n in (1, LAYERS):
-            args = [x.to(dev)] + dev_w[:4 * n]
+            args = [x.to(dev)] + dev_w[:NW * n]
             try:
                 fn, out, built = compiled(kern, n, args)
             except Exception as err:
