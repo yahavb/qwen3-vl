@@ -16,7 +16,7 @@ s = open(JOB).read()
 s = s.replace("  name: qwen3-vl-30b-a3b-sglang-trn3-vision\n", f"  name: {name}\n", 1)
 s = s.replace("        node-type: trn3-dev1",
               f"        node-type: trn3-dev1\n        kubernetes.io/hostname: ip-192-168-192-{node}.us-east-2.compute.internal")
-anchor = '            - {name: QWEN3_VL_VISION_TIMING, value: "1"}'
+anchor = '            - {name: QWEN3_VL_VISION_TIMING, value: "0"}'
 present = {k for k in env if re.search(r"- \{name: " + re.escape(k) + r", value: ", s)}
 for k, v in env.items():  # new keys first, while the anchor still reads as committed
     if k not in present:
