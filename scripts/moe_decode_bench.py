@@ -1,0 +1,168 @@
+"""Decode MoE kernels of one Qwen3-VL-30B-A3B TP16 rank (H 2048, 128 experts x 48 columns, top-8) on one logical
+NeuronCore (LNC2): the served nkilib moe_block_tkg (selective.fused_moe_block with the serving job's
+QWEN3_VL_MOE_* switches) against sglang-neuron's moe_lowc_bf16 (each distinct expert loaded once for all tokens).
+Both take the pre-norm x [T, H] and do the norm, router, top-8 and experts.
+
+LAYERS calls are chained inside ONE graph (each layer's output is the next layer's input, each layer with its own
+weights, so routing differs per layer), so the per-layer time (T_L - T_1) / (L - 1) excludes the graph launch.
+Random weights; routing is random. Served reference point: 126 us a layer at 13 decode tokens (serving profile).
+
+Accuracy: one layer of each kernel against a torch fp32 reference (routing from the bf16-rounded normed x, as both
+kernels route; experts in fp32), and the new kernel against the served one: rel-RMS = rms(a - b) / rms(b).
+
+  MOEDEC_TOKENS=1,6,13 MOEDEC_LAYERS=8 MOEDEC_KERNELS=served,lowc python3 scripts/moe_decode_bench.py
+"""
+import json
+import os
+import statistics
+import time
+
+# the serving job's decode MoE switches (qwen3-vl-30b-a3b-sglang-trn3-vision-job.yaml), read at trace time
+for k in ("FUSED_GATE_UP", "DOWN_NOSWAP", "BATCHED_EXPERTS", "DOWN_LOAD_SCALAR", "EAGER_AFFINITIES", "GAMMA_BF16",
+          "NORM_DMA_LOAD", "LOAD_SPREAD"):
+    os.environ.setdefault(f"QWEN3_VL_MOE_{k}", "1")
+
+import torch
+
+H, E, I, K, EPS = 2048, 128, 48, 8, 1e-6
+LAYERS = int(os.environ.get("MOEDEC_LAYERS", "8"))
+TOKENS = [int(t) for t in os.environ.get("MOEDEC_TOKENS", "1,6,13").split(",")]
+KERNELS = os.environ.get("MOEDEC_KERNELS", "served,lowc").split(",")
+WINDOW, WINDOWS = 20, 9
+
+import torch_neuronx  # noqa: F401
+from sglang_neuron.backend import stack
+from sglang_neuron.backend.stack import wrap_nki
+from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_FALLBACK
+from sglang_neuron.models.qwen3_vl_moe import selective
+from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16
+from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+dev = torch.device("neuron", 0)
+LOWC = wrap_nki(moe_lowc_bf16)[get_logical_nc_config()]
+
+
+def served(x, gamma, rw, gu, dn):
+    return selective.fused_moe_block(x, gamma=gamma, eps=EPS, router_weight_t=rw, gate_up=gu, down=dn, top_k=K,
+                                     norm_topk_prob=True)
+
+
+def lowc(x, gamma, rw, gu, dn):
+    return LOWC(x, gamma.reshape(1, -1), rw, gu, dn, eps=EPS)
+
+
+FN = {"served": served, "lowc": lowc}
+
+
+def layer_weights(g):
+    gamma = (1.0 + 0.1 * torch.randn(H, generator=g)).to(torch.bfloat16)
+    rw = (torch.randn(H, E, generator=g) * 0.05).to(torch.bfloat16)  # router [H, E] (served layout)
+    gu = (torch.randn(E, H, 2, I, generator=g) * 0.02).to(torch.bfloat16)
+    dn = (torch.randn(E, I, H, generator=g) * 0.02).to(torch.bfloat16)
+    return [gamma, rw, gu, dn]
+
+
+def reference(x, gamma, rw, gu, dn, scale_late=False):
+    """scale_late: route and project bf16(x * gamma) scaled by rsqrt(mean(x^2) + eps) afterwards (the new kernel's
+    rounding order), instead of bf16(normed x); the two differ only by bf16 rounding, which can flip a near-tied
+    8th expert."""
+    xf = x.float()
+    rstd = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS)
+    if scale_late:
+        xb = (xf * gamma.float()).to(torch.bfloat16).float() * rstd
+    else:
+        xb = (xf * rstd * gamma.float()).to(torch.bfloat16).float()
+    probs = torch.softmax(xb @ rw.float(), dim=-1)
+    w, idx = torch.topk(probs, K, dim=-1)
+    w = w / w.sum(-1, keepdim=True)
+    out = torch.zeros(x.shape[0], H)
+    for t in range(x.shape[0]):
+        for k in range(K):
+            e = int(idx[t, k])
+            g_u = xb[t] @ gu[e].float().reshape(H, 2 * I)
+            h = torch.nn.functional.silu(g_u[:I]) * g_u[I:]
+            out[t] += w[t, k] * (h @ dn[e].float())
+    return out, idx
+
+
+def rel_rms(a, b):
+    return float((a.float() - b.float()).pow(2).mean().sqrt() / b.float().pow(2).mean().sqrt())
+
+
+def make(kern, n):
+    f = FN[kern]
+
+    def run(x, *ws):
+        h = x
+        for i in range(n):
+            out = f(h, *ws[4 * i:4 * i + 4])
+            h = out.to(torch.bfloat16)
+        return out
+    return run
+
+
+def compiled(kern, n, args):
+    fn = torch.compile(make(kern, n), backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
+                       options=dict(_NO_EAGER_FALLBACK))
+    t0 = time.time()
+    with stack.compile_scope(COMPILER_ARGS):
+        out = fn(*args).cpu()
+    return fn, out, time.time() - t0
+
+
+g = torch.Generator().manual_seed(0)
+weights = [t for _ in range(LAYERS) for t in layer_weights(g)]
+dev_w = [t.to(dev) for t in weights]
+summary = {}
+for T in TOKENS:
+    x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16)
+    ref, idx = reference(x, *weights[:4])
+    ref_late, idx_late = reference(x, *weights[:4], scale_late=True)
+    flips = int((torch.sort(idx, -1).values != torch.sort(idx_late, -1).values).any(-1).sum())
+    distinct = len(set(idx.flatten().tolist()))
+    outs, res = {}, {}
+    for kern in KERNELS:
+        for n in (1, LAYERS):
+            args = [x.to(dev)] + dev_w[:4 * n]
+            try:
+                fn, out, built = compiled(kern, n, args)
+            except Exception as err:
+                import traceback
+                print(f"MOEDEC {kern} T={T} layers={n}: FAILED {type(err).__name__}: {str(err)[:3000]}", flush=True)
+                traceback.print_exc(limit=-12)
+                break
+            if n == 1:
+                outs[kern] = out.float().reshape(T, H)
+                if os.environ.get("MOEDEC_PROFILE_DIR"):
+                    from sglang_neuron.model_executor.profiling import device_profile
+
+                    with device_profile(os.path.join(os.environ["MOEDEC_PROFILE_DIR"], f"{kern}_T{T}")):
+                        for _ in range(3):
+                            o = fn(*args)
+                        o.cpu()
+            times = []
+            for _ in range(WINDOWS):
+                t = time.perf_counter()
+                for _ in range(WINDOW):
+                    o = fn(*args)
+                o.cpu()
+                times.append((time.perf_counter() - t) / WINDOW * 1e6)
+            res[(kern, n)] = statistics.median(times)
+            print("MOEDEC " + json.dumps(dict(kernel=kern, T=T, layers=n, built_s=round(built, 1),
+                                              us=round(res[(kern, n)], 1),
+                                              spread_us=round(max(times) - min(times), 1))), flush=True)
+        if (kern, LAYERS) in res:
+            per = (res[(kern, LAYERS)] - res[(kern, 1)]) / (LAYERS - 1)
+            summary[(kern, T)] = per
+            acc = rel_rms(outs[kern], ref)
+            acc_late = rel_rms(outs[kern], ref_late)
+            tok = ((outs[kern] - ref).pow(2).mean(-1).sqrt() / ref.pow(2).mean(-1).sqrt()).tolist()
+            print(f"MOEDEC per-token relrms kernel={kern} T={T}: " + " ".join(f"{v:.1e}" for v in tok), flush=True)
+            print(f"MOEDEC RESULT kernel={kern} T={T} per_layer_us={per:.1f} relrms_vs_fp32={acc:.2e} "
+                  f"relrms_vs_fp32_scale_late={acc_late:.2e} tokens_routed_differently_by_rounding_order={flips} "
+                  f"distinct_experts={distinct}", flush=True)
+    if "served" in outs and "lowc" in outs:
+        print(f"MOEDEC RESULT T={T} lowc_vs_served_relrms={rel_rms(outs['lowc'], outs['served']):.2e}", flush=True)
+for (kern, T), per in sorted(summary.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+    print(f"MOEDEC SUMMARY T={T} {kern} {per:.1f} us/layer", flush=True)
+print("MOEDEC DONE", flush=True)
