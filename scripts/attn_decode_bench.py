@@ -1,0 +1,150 @@
+"""Decode attention of one Qwen3-VL-30B-A3B TP16 rank (H 2048, 2 query heads, 1 KV head, head_dim 128, page 128) on
+one logical NeuronCore (LNC2): the served kernel (attention_decode_paged: nkilib attention_block_tkg with the fused
+input norm, QKV, q/k norm, RoPE, attention over the row's pages, the K/V write and the O projection), under the env
+switches of this process (read at trace time, so run one process per variant).
+
+LAYERS calls are chained inside ONE graph (x <- x + attn_i(x), each layer with its own weights and caches), so the
+per-layer time (T_L - T_1) / (L - 1) excludes the graph launch. Each row's history is ATTNDEC_POS tokens on shuffled
+pages of a graph context of ATTNDEC_CTX tokens (the served decode at 1.2k-1.6k tokens runs the 2048 graph).
+
+The 1-layer output is saved to ATTNDEC_OUT (a .pt) for comparing variants; it is also checked against the module's
+torch path (fp32 softmax over the same bf16 inputs).
+
+  ATTNDEC_TOKENS=1,13 ATTNDEC_LAYERS=8 ATTNDEC_OUT=/tmp/ctl.pt python3 scripts/attn_decode_bench.py
+  python3 scripts/attn_decode_bench.py compare /tmp/ctl.pt /tmp/new.pt
+"""
+import json
+import os
+import statistics
+import sys
+import time
+
+import torch
+
+if len(sys.argv) > 2 and sys.argv[1] == "compare":
+    a, b = torch.load(sys.argv[2]), torch.load(sys.argv[3])
+    for k in a:
+        if k in b:
+            d = (a[k].float() - b[k].float()).abs()
+            print(f"ATTNDEC compare {k}: max abs {float(d.max()):.3e} mean abs {float(d.mean()):.3e} "
+                  f"(max |ref| {float(a[k].float().abs().max()):.3e})", flush=True)
+    raise SystemExit(0)
+
+H, NQ, D, PAGE, EPS = 2048, 2, 128, 128, 1e-6
+LAYERS = int(os.environ.get("ATTNDEC_LAYERS", "8"))
+TOKENS = [int(t) for t in os.environ.get("ATTNDEC_TOKENS", "1").split(",")]
+CTX = int(os.environ.get("ATTNDEC_CTX", "2048"))
+POS = int(os.environ.get("ATTNDEC_POS", "1400"))
+POOL_PAGES = 257
+WINDOW, WINDOWS = 20, 9
+
+import torch_neuronx  # noqa: F401
+
+torch._dynamo.config.cache_size_limit = 64
+torch._dynamo.config.recompile_limit = 64
+from sglang_neuron.backend import stack
+from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_FALLBACK
+from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs
+
+dev = torch.device("neuron", 0)
+NW = 7  # tensors a layer
+
+
+def layer_weights(g):
+    gamma = (1.0 + 0.1 * torch.randn(1, H, generator=g)).to(torch.bfloat16)
+    w_qkv = (torch.randn(H, (NQ + 2) * D, generator=g) * 0.02).to(torch.bfloat16)
+    q_norm = (1.0 + 0.1 * torch.randn(1, D, generator=g)).to(torch.bfloat16)
+    k_norm = (1.0 + 0.1 * torch.randn(1, D, generator=g)).to(torch.bfloat16)
+    w_out = (torch.randn(NQ * D, H, generator=g) * 0.02).to(torch.bfloat16)
+    k_cache = torch.randn(POOL_PAGES, 1, PAGE, D, generator=g).to(torch.bfloat16)
+    v_cache = torch.randn(POOL_PAGES, 1, PAGE, D, generator=g).to(torch.bfloat16)
+    return [gamma, w_qkv, q_norm, k_norm, w_out, k_cache, v_cache]
+
+
+def make(n, B, torch_path=False):
+    def run(x, cos, sin, table, update_idx, pos_ids, active_mask, max_context, *ws):
+        from sglang_neuron.ops.attention.attention_decode_paged import PagedDecodeInputs
+
+        inputs = PagedDecodeInputs(table, update_idx, pos_ids, active_mask, max_context)
+        h = x
+        out = None
+        for i in range(n):
+            gamma, w_qkv, qn, kn, wo, kc, vc = ws[NW * i:NW * (i + 1)]
+            kw = dict(w_qkv=w_qkv, bias_qkv=None, q_norm=qn, k_norm=kn, norm_eps=EPS, cos=cos, sin=sin, k_cache=kc,
+                      v_cache=vc, inputs=inputs, softmax_scale=D ** -0.5, w_out=wo, rms_gamma=gamma, rms_eps=EPS)
+            out = attention_decode_paged(h.unsqueeze(1), **kw)
+            h = (h.float() + out.float()).to(torch.bfloat16)
+        return out
+    return run
+
+
+def rope_tables(B):
+    inv = 1.0 / (5e6 ** (torch.arange(0, D, 2).float() / D))
+    pos = torch.full((B,), float(POS))
+    ang = pos[:, None] * inv[None]
+    # [B, d / 2] -> the kernel's [d / 2, B, 1]
+    return (ang.cos().to(torch.bfloat16).t().unsqueeze(-1).contiguous(),
+            ang.sin().to(torch.bfloat16).t().unsqueeze(-1).contiguous())
+
+
+g = torch.Generator().manual_seed(0)
+weights = [t for _ in range(LAYERS) for t in layer_weights(g)]
+dev_w = [t.to(dev) for t in weights]
+saved, summary = {}, {}
+for B in TOKENS:
+    x = (torch.randn(B, H, generator=g) * 0.5).to(torch.bfloat16)
+    blocks = CTX // PAGE
+    perm = torch.randperm(POOL_PAGES - 1, generator=g)[:B * blocks] + 1  # page 0 is SGLang's reserved page
+    block_table = perm.reshape(B, blocks).to(torch.int32)
+    positions = torch.full((B,), POS, dtype=torch.int64) - torch.arange(B) * 37  # rows of different lengths
+    slots = block_table[torch.arange(B), positions // PAGE].long() * PAGE + positions % PAGE
+    inp = paged_decode_inputs(block_table, slots, positions, kv_heads=1, q_heads=NQ, page=PAGE)
+    cos, sin = rope_tables(B)
+    head = [x, cos, sin, inp.table, inp.update_idx, inp.pos_ids, inp.active_mask, inp.max_context]
+    # torch reference of one layer, on CPU copies of the caches (the call writes them)
+    ref_w = [t.clone() for t in weights[:NW]]
+    ref = make(1, B)(*head, *ref_w).float()
+    res = {}
+    for n in (1, LAYERS):
+        args = [t.to(dev) for t in head] + dev_w[:NW * n]
+        fn = torch.compile(make(n, B), backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
+                           options=dict(_NO_EAGER_FALLBACK))
+        t0 = time.time()
+        try:
+            with stack.compile_scope(COMPILER_ARGS):
+                out = fn(*args).cpu()
+        except Exception as err:
+            import traceback
+            print(f"ATTNDEC B={B} layers={n}: FAILED {type(err).__name__}: {str(err)[:3000]}", flush=True)
+            traceback.print_exc(limit=-12)
+            raise SystemExit(1)
+        built = time.time() - t0
+        if n == 1:
+            saved[f"B{B}"] = out.float()
+            d = (out.float() - ref).abs()
+            print(f"ATTNDEC B={B} vs torch: max abs {float(d.max()):.3e} (max |ref| {float(ref.abs().max()):.3e})",
+                  flush=True)
+            if os.environ.get("ATTNDEC_PROFILE_DIR"):
+                from sglang_neuron.model_executor.profiling import device_profile
+
+                with device_profile(os.path.join(os.environ["ATTNDEC_PROFILE_DIR"], f"B{B}")):
+                    for _ in range(3):
+                        o = fn(*args)
+                    o.cpu()
+        times = []
+        for _ in range(WINDOWS):
+            t = time.perf_counter()
+            for _ in range(WINDOW):
+                o = fn(*args)
+            o.cpu()
+            times.append((time.perf_counter() - t) / WINDOW * 1e6)
+        res[n] = statistics.median(times)
+        print("ATTNDEC " + json.dumps(dict(B=B, layers=n, built_s=round(built, 1), us=round(res[n], 1),
+                                           spread_us=round(max(times) - min(times), 1))), flush=True)
+    per = (res[LAYERS] - res[1]) / (LAYERS - 1)
+    summary[B] = round(per, 2)
+    print(f"ATTNDEC B={B} per-layer {per:.2f} us", flush=True)
+print("ATTNDEC summary " + json.dumps(dict(variant=os.environ.get("ATTNDEC_VARIANT", ""), per_layer_us=summary)),
+      flush=True)
+if os.environ.get("ATTNDEC_OUT"):
+    torch.save(saved, os.environ["ATTNDEC_OUT"])
