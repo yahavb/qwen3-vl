@@ -230,6 +230,11 @@ spec:
             # vision tower sequence-parallel (7cffade): image first token 130 -> 123 ms paired; 6/13 streams unchanged
             # (505 / 753 tok/s); gate answer 60/61 top-1 against fp32 (was 58/60), CE 0.226 (was 0.205)
             - {name: QWEN3_VL_VISION_SP, value: "1"}
+            # MoE prefill loads expert weights on the hardware DMA queues (bit-identical; 0.661 -> 0.527 ms a call)
+            - {name: SGLANG_NEURON_MOE_HYBRID_HWDGE, value: "1"}
+            # residual stream row-sharded in prefill (reduce-scatter/all-gather); same CPU-reference score as off.
+            # Both on, clean pair: image first token 130 -> 109 ms, text 89 -> 71 ms
+            - {name: QWEN3_VL_PREFILL_SP, value: "1"}
             # 1 logs each vision tower call's time with a device sync before the prefill: costs ~3 ms of image first
             # token (127 vs 124 ms paired), so off
             - {name: QWEN3_VL_VISION_TIMING, value: "0"}
