@@ -78,6 +78,8 @@ spec:
               echo "PROVENANCE compile cache: /cache/sglang/$CACHE_SHA (plugin $PLUGIN_SHA)"
               python3 -m pip uninstall -y -q sglang-neuron 2>&1 | tail -2 || true
               python3 -m pip install -q --no-deps --no-build-isolation -e /tmp/sglang-neuron 2>&1 | tail -3
+              # EXTRA_PIP: optional extra wheels for an experiment (e.g. pyspng for QWEN3_VL_FAST_PNG)
+              [ -n "${EXTRA_PIP:-}" ] && python3 -m pip install -q $EXTRA_PIP 2>&1 | tail -2 || true
               python3 -c 'import importlib.metadata as m, sglang_neuron; print("PROVENANCE after:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "transformers")}, "| sglang_neuron at", sglang_neuron.__path__[0])'
               python3 -c 'from sglang_neuron.models.catalog import MODELS; print("PROVENANCE catalog:", MODELS["Qwen3VLMoeForConditionalGeneration"].package)'
 
