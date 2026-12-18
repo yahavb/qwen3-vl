@@ -89,7 +89,8 @@ spec:
 
               t_mark "sglang serve: load + compile + warmup"
               echo "════════ SGLANG SERVE (TP=$TP_DEGREE EP=$EP_DEGREE, image input) ════════"
-              # a server above 4k context: decode graphs of 1 and 13 rows over 2048, 4096 and the whole context only
+              # a server above 4k context: decode graphs of 1, 6 and 13 rows over 2048, 4096 and the whole context only
+              # (the 6-row graph: 6 streams 109.5 -> 132.0 a stream, moderation 423 -> 390 ms at 6, same answers)
               # (LONG_DECODE_BS, LONG_DECODE_LADDER; empty LONG_DECODE_BS keeps the plugin's ladder). 32k, staggered
               # traffic: 1 stream 263.4 -> 296.9 tok/s, moderation 127 -> 117 ms, 6 streams 99 -> 109.5, 13 streams
               # 72.3 -> 98.5 a stream. Gate: the 4k-context server's answer; CPU fp32 57/61, CE 0.256 (baseline
@@ -222,7 +223,7 @@ spec:
             - {name: MAX_TOTAL_TOKENS, value: "32768"}
             - {name: MEM_FRACTION, value: "0.8"}
             - {name: EXTRA_SERVER_ARGS, value: ""}
-            - {name: LONG_DECODE_BS, value: "1 13"}
+            - {name: LONG_DECODE_BS, value: "1 6 13"}
             - {name: LONG_DECODE_LADDER, value: "2048,4096"}
             # decode experts in moe_tkg selective mode: each token reads its 8 experts, not all 128 (needs EP 1).
             # trn2 TP4: 22.09 -> 83.44 tok/s, TTFT 0.176 -> 0.121 s, GSM8K-100 0.98
