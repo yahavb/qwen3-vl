@@ -110,8 +110,19 @@ All of these are set in the traffic job. Values are as set there.
 - **Decode, 1 stream, 4.17 ms per step:** two TP16 all-reduces per layer cost about 1.4 ms of idle per step. A 32 KB all-reduce has a floor of 13.1 µs and runs at 13.9–15 µs in the graph. This is fixed latency, and the mesh algorithm is the only one offered. Reaching 285 tok/s needs 3.5 ms per step.
 - **Prefill, chat 1,243 tokens:** 117.6 ms of kernel time, of which 32.3 ms is idle. About 9.2 ms is the two collectives per layer, 5.8 MB each at about 58 GB/s. About 2.4 ms is the token-to-expert map's per-expert chain.
 
+## Speculative decoding (n-gram, measured, not shipped)
+
+- Code: plugin branch `qwen3-vl-spec` at d42f506. It reuses SGLang core's own NGRAM worker. The plugin adds only the verify graphs for k+1 tokens per row (nkilib attention with up to 8 query tokens per row and the real tree mask), the verify metadata, and the KV move for accepted tokens.
+- Flags: `SGLANG_NEURON_SPEC_VERIFY_TOKENS=4` with `--speculative-algorithm NGRAM --speculative-num-draft-tokens 4 --speculative-ngram-max-bfs-breadth 1 --disable-overlap-schedule`, decode buckets `1 4 8 16`. Breadth 1 is forced because SGLang refuses a wider tree with page size 128.
+- Varied chat prompts, decode tok/s per request at 1 / 6 / 13 streams: 131.5 / 70.2 / 49.8. Shipped is about 240 at 1 stream and 77 at 13. First token: 0.129 / 0.148 / 0.177 s.
+- Repeated-report prompts: 275.8 / 120.8 / 63.5. This is the only case that beats shipped.
+- Acceptance length: about 1.75 at 1 stream, 2.5 at 6, 2.9 at 13. GSM8K-500 at 8 parallel: 0.928. The same-day baseline answer check was pending.
+- Verify step, best measured windows: 7.8 ms for 4 tokens, about 23 ms for 32 tokens, about 42 ms for 64 tokens. Plain decode is 4.17 / about 8 / 11.48 ms for 1 / 8 / 16 rows. More tokens touch more distinct experts, so the MoE cost grows with tokens, and turning off the overlap scheduler adds a few ms. 285 tok/s at 13 streams is out of reach for speculative decoding on this kernel.
+- SGLang hooks that are missing, so the plugin replaces them: `reconstruct_tree` imports sgl_kernel when the module loads. `verify_tree_greedy_func`, `fill_front_out_cache_loc_func`, `fill_accept_out_cache_loc_func` and `reconstruct_indices_from_tree_mask_func` have no out-of-tree hook; only `get_speculative_cache_locs_fn` does. `eagle_sample` reads logits only, so a graph that returns token ids has to fake them. The KV pool needs `enable_kv_cache_copy` and `move_kv_cache`.
+- Published EAGLE3 heads: AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 and nm-testing/Speculator-Qwen3-30B-MOE-VL-Eagle3. Both are untried; a draft step adds about 1.5–2 ms per token.
+
 ## In flight when this was written
 
-- Speculative decoding is at the study stage. The plan is to reuse SGLang core's spec-decoding loop, likely with a Qwen3-0.6B draft. The plugin adds only the Neuron parts: verify graphs for k+1 tokens per row, the draft graphs, and KV cache handling for those shapes. This is the one path that could close most of the decode gap at 13 streams.
+- Speculative decoding: first numbers are in (section below). The shipped-baseline rerun for the same-day comparison and the GSM8K answer check was still running.
 
 The branch head and the traffic job together are the port target.
