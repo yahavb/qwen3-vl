@@ -175,6 +175,13 @@ spec:
             # trn3 TP16 step at 6 streams 8.48 -> 8.01 ms (1 and 13 streams unchanged; at 16 rows it loses), GSM8K-100 0.970 same answers
             - {name: QWEN3_VL_MOE_DOWN_LOAD_SYNC_EVERY, value: "2"}
             - {name: QWEN3_VL_MOE_DOWN_LOAD_SYNC_T, value: "8"}
+            # MoE down sums of 4 tokens on PSUM partitions 0/32/64/96, one PSUM->SBUF copy a group (16-row graph only):
+            # trn3 TP16 step at 13 streams 11.89 -> 11.48 ms (1/6 streams unchanged); GSM8K-500 at 16 parallel 0.936 vs 0.932
+            - {name: QWEN3_VL_MOE_DOWN_ROWGROUP, value: "1"}
+            - {name: QWEN3_VL_MOE_DOWN_ROWGROUP_T, value: "16"}
+            # prefill moe_cte DMAs on the hardware DGE (indirect ones stay software): GpSimd issued them, ~29 ms of a
+            # 544-token prefill; trn3 first token 1 stream chat 1.2k 0.156 -> 0.137 s, moderation 500 0.116 -> 0.100 s
+            - {name: QWEN3_VL_MOE_CTE_HWDGE, value: "1"}
             - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
             - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
