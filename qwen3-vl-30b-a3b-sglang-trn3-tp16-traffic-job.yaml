@@ -164,7 +164,7 @@ spec:
             - {name: BRANCH, value: "main"}
             - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
             - {name: PLUGIN_BRANCH, value: "qwen3-vl-moe-text"}
-            - {name: PLUGIN_REF, value: "de29b2b"}
+            - {name: PLUGIN_REF, value: "8ec80ee"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
             - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
@@ -189,6 +189,10 @@ spec:
             # prefill: every 3rd moe_cte weight-load DMA issued from the Scalar queue (Sync was the issue bottleneck). trn3 first token at 1 stream
             # chat 0.139 -> 0.132-0.134 s, moderation 0.100 -> 0.094-0.096 s on two nodes; every 2nd, 4th weaker. GSM8K-500 at 8 parallel same answers
             - {name: QWEN3_VL_MOE_CTE_HWDGE_SPLIT, value: "3"}
+            # prefill MoE: the routing affinities [T, E] by a one-hot compare instead of a scatter (the scatter ran as a chain of
+            # indirect DMAs, ~3.5-4 ms idle in a 1.2k-token prefill). First token at 1 stream chat 0.130-0.133 -> 0.128-0.130 s,
+            # moderation 0.094-0.097 -> 0.092-0.095 s on three nodes; GSM8K-500 at 8 parallel same answers
+            - {name: QWEN3_VL_MOE_AFF_ONEHOT, value: "1"}
             # prefill ladder graphs all-reduce only their rung's real-token rows (rounded to 128; the padding rows pass through unreduced):
             # all-reduce waits 7.0 -> 5.0 ms in a 544-token prefill; first token at 1 stream chat 0.133 -> 0.130 s, moderation 0.096 -> 0.094 s
             # (5 of 6 paired runs on three nodes); GSM8K-500 at 8 parallel same answers. Needs SGLANG_NEURON_PREFILL_MOE_BLOCKS.
