@@ -250,6 +250,8 @@ spec:
             - {name: QWEN3_VL_ROPE_ONE_UPLOAD, value: "1"}
             # one-exchange attention combine for 1-stream decode: 259.4 vs 256.9 tok/s (two nodes), 13 streams unchanged, gate pass
             - {name: QWEN3_VL_MOE_ATTN_ONEXCHG, value: "1"}
+            # attention block index tables built once a step on the host (exact): 1 stream 261.6 vs 259.4 / 259.5 (two nodes), 13 streams 100.4-102.4 vs 101.5-103.0, gate pass
+            - {name: QWEN3_VL_MOE_ATTN_BLKPRE, value: "1"}
             # image first token, one server at a time on one node (control, candidate, control): 104 / 98 / 108 ms,
             # text unchanged, same gate answer; all four below together.
             # the PNG decoder that QWEN3_VL_FAST_PNG uses (5.9 ms for the gate image against 11.5 for PIL)
