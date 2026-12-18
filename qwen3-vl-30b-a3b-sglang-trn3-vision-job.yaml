@@ -260,6 +260,8 @@ spec:
             - {name: QWEN3_VL_LM_HEAD_GREEDY, value: "1"}
             # 1-token MoE kernel without the cross-core exchange (each core's partial of the whole row, the graph all-reduce sums 32): 1 stream 280.18 vs 279.37 same node, 280.38 vs 279.1-279.9 on a second node; 13 streams flat; gate pass
             - {name: QWEN3_VL_MOE_T1_NOX, value: "1"}
+            # attention decode split across the two cores by query head (no QKV exchange, no context merge): 1 stream 281.99 vs 280.4 (.22), 284.13 (.9), 283.40 with R4 (.59); 6 and 13 streams flat; gate pass
+            - {name: QWEN3_VL_MOE_ATTN_HEADSPLIT, value: "1"}
             # image first token, one server at a time on one node (control, candidate, control): 104 / 98 / 108 ms,
             # text unchanged, same gate answer; all four below together.
             # the PNG decoder that QWEN3_VL_FAST_PNG uses (5.9 ms for the gate image against 11.5 for PIL)
