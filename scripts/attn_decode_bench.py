@@ -116,6 +116,10 @@ for B in TOKENS:
         except Exception as err:
             import traceback
             print(f"ATTNDEC B={B} layers={n}: FAILED {type(err).__name__}: {str(err)[:3000]}", flush=True)
+            c = err
+            while c.__cause__ is not None or c.__context__ is not None:
+                c = c.__cause__ or c.__context__
+            print(f"ATTNDEC root cause {type(c).__name__}: {str(c)[-2000:]}", flush=True)
             traceback.print_exc(limit=-12)
             raise SystemExit(1)
         built = time.time() - t0
