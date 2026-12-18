@@ -256,6 +256,8 @@ spec:
             - {name: QWEN3_VL_MOE_T1_OUT_BF16, value: "1"}
             # 1-token MoE kernel does the first residual add after the attention all-reduce (no add DMA + core barrier): 1 stream 270.6 vs 267.0 on full defaults, 266.7 vs 261.6 alone, 13 streams 102.6 vs 100.0, gate pass
             - {name: QWEN3_VL_MOE_T1_RESID, value: "1"}
+            # LM head + greedy pick per core (batch <= 8, greedy, no top logprobs; same tokens): 1 stream 279.3 vs 273.0 same node, 279.6 on a second node; first token, 6 and 13 streams unchanged; gate pass
+            - {name: QWEN3_VL_LM_HEAD_GREEDY, value: "1"}
             # image first token, one server at a time on one node (control, candidate, control): 104 / 98 / 108 ms,
             # text unchanged, same gate answer; all four below together.
             # the PNG decoder that QWEN3_VL_FAST_PNG uses (5.9 ms for the gate image against 11.5 for PIL)
