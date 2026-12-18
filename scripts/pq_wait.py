@@ -5,6 +5,7 @@ Exposed wait is time no engine computes while the kernel waits on a DMA or anoth
 prefetching loads earlier could hide. Each wait bin is charged to the NKI source line of the semaphore wait in it.
 Usage: pq_wait.py <parquet dir>"""
 import glob
+import os
 import sys
 
 import numpy as np
@@ -24,6 +25,7 @@ hlo = df["hlo_name"].fillna("").astype(str) if "hlo_name" in df.columns else src
 df["file"] = [s.split("/")[-1].split(":")[0] if s else ("hlo:" + h.split("=")[0].strip().lstrip("%").split(".")[0]
               if h else "op:" + o) for s, h, o in zip(src, hlo, op)]
 comp_by = {}
+comp_line = {}
 gaps = {}
 cc = None
 if "CcOp" in files:
@@ -55,6 +57,16 @@ for x in sorted(df["execution_index"].unique()):
         a, b = (s - t0) // BIN, (e - t0) // BIN + 1
         seg = cfile[a:b]
         seg[seg == ""] = f
+    want = [w for w in os.environ.get("PQX_LINES", "moe_lowc_bf16.py,attention_tkg.py").split(",") if w]
+    cline = np.full(nb, "", dtype=object)
+    gw = gc[gc["file"].isin(want)]
+    for s, e, ln, o in zip(gw["start_ts"].astype(np.int64), gw["end_ts"].astype(np.int64), gw["line"], gw["opcode"]):
+        a, b = (s - t0) // BIN, (e - t0) // BIN + 1
+        seg = cline[a:b]
+        seg[seg == ""] = f"{ln} {o}"
+    for ln in np.unique(cline[comp]):
+        if ln:
+            comp_line.setdefault(ln, []).append(int((cline == ln).sum()))
     for f in np.unique(cfile[comp]):
         comp_by.setdefault(f, []).append(int((cfile == f).sum()))
     # gaps with no instruction at all: charged to (file of the last instruction to end before, file of the next)
@@ -94,6 +106,8 @@ for k, v in tot.items():
     print(f"PQX {k:20s} {np.median(v) * BIN / 1e6:7.3f} ms a step (median of {n})")
 for f, v in sorted(comp_by.items(), key=lambda kv: -sum(kv[1]))[:25]:
     print(f"PQX compute {f:45s} {sum(v) / n * BIN / 1e3:8.1f} us a step")
+for ln, v in sorted(comp_line.items(), key=lambda kv: -sum(kv[1]))[:40]:
+    print(f"PQX line {ln:55s} {sum(v) / n * BIN / 1e3:8.1f} us a step")
 for (a, b), v in sorted(gaps.items(), key=lambda kv: -sum(kv[1]))[:15]:
     print(f"PQX gap {a} -> {b}: {sum(v) / n * BIN / 1e3:.1f} us a step in {len(v) // n} gaps")
 for ln, v in sorted(lines.items(), key=lambda kv: -sum(kv[1]))[:12]:
