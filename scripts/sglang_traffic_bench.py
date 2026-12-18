@@ -83,11 +83,14 @@ def one_request(url, model, messages, max_tokens):
     return {"ttft": ttft, "tps": tps, "e2e": t_end - t0, "tokens": toks, "prompt_tokens": prompt}
 
 
-def run_level(url, model, prompts, max_tokens, conc, rounds):
+def run_level(url, model, prompts, max_tokens, conc, rounds, gap_s=0.0):
+    """conc closed-loop streams, each sending rounds requests; stream i starts i * gap_s after the first (gap_s 0:
+    all at once, so every round's prefills arrive together)."""
     results, errors, lock = [], [], threading.Lock()
     it = iter(prompts)
 
-    def worker():
+    def worker(i):
+        time.sleep(i * gap_s)
         for _ in range(rounds):
             with lock:
                 msgs = next(it)
@@ -100,7 +103,7 @@ def run_level(url, model, prompts, max_tokens, conc, rounds):
                     errors.append(repr(e)[:200])
 
     t0 = time.perf_counter()
-    ths = [threading.Thread(target=worker) for _ in range(conc)]
+    ths = [threading.Thread(target=worker, args=(i,)) for i in range(conc)]
     for t in ths:
         t.start()
     for t in ths:
@@ -129,20 +132,28 @@ def main():
     ap.add_argument("--ttft-max", type=float, default=0.100)
     ap.add_argument("--tps-min", type=float, default=285.0)
     ap.add_argument("--label", default="sglang")
+    ap.add_argument("--stagger", action="store_true",
+                    help="spread the streams' starts evenly over one request's duration (measured at 1 stream before "
+                         "the levels), so requests arrive spread out as in steady traffic instead of all at once")
     a = ap.parse_args()
 
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.tokenizer)
-    n = sum(a.concurrency) * a.rounds + 2
+    n = sum(a.concurrency) * a.rounds + 4
     chat_prompts = make_prompts(tok, a.chat_in, n, "chat")
     mod_prompts = make_prompts(tok, a.mod_in, n, "mod")
 
     # one request of each kind first, outside the measurement
     one_request(a.url, a.model, chat_prompts.pop(), 8)
     one_request(a.url, a.model, mod_prompts.pop(), 8)
+    chat_s = mod_s = 0.0
+    if a.stagger:
+        chat_s = one_request(a.url, a.model, chat_prompts.pop(), a.chat_out)["e2e"]
+        mod_s = one_request(a.url, a.model, mod_prompts.pop(), a.mod_out)["e2e"]
+        print(f"TRAFFIC {a.label} stagger: one chat request {chat_s:.3f} s, one moderation {mod_s:.3f} s at 1 stream", flush=True)
 
     for c in a.concurrency:
-        res, err, wall = run_level(a.url, a.model, chat_prompts, a.chat_out, c, a.rounds)
+        res, err, wall = run_level(a.url, a.model, chat_prompts, a.chat_out, c, a.rounds, chat_s / c)
         ttft = [r["ttft"] for r in res]
         tps = [r["tps"] for r in res]
         meet = sum(1 for r in res if r["ttft"] is not None and r["tps"] is not None
@@ -154,7 +165,7 @@ def main():
               f"meet(ttft<={a.ttft_max}s & tps>={a.tps_min})={meet}/{len(res)}", flush=True)
         for e in err[:3]:
             print(f"TRAFFIC {a.label} chat conc={c} error: {e}", flush=True)
-        res, err, wall = run_level(a.url, a.model, mod_prompts, a.mod_out, c, a.rounds)
+        res, err, wall = run_level(a.url, a.model, mod_prompts, a.mod_out, c, a.rounds, mod_s / c)
         print(f"TRAFFIC {a.label} moderation conc={c} n={len(res)} err={len(err)} prompt_tokens={pct([r['prompt_tokens'] for r in res], 50)} "
               f"out_tokens={pct([r['tokens'] for r in res], 50)} e2e_p50={pct([r['e2e'] for r in res], 50):.3f} "
               f"e2e_p90={pct([r['e2e'] for r in res], 90):.3f} ttft_p50={pct([r['ttft'] for r in res], 50):.3f}", flush=True)
