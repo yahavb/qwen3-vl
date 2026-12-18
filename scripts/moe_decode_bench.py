@@ -31,6 +31,10 @@ KERNELS = os.environ.get("MOEDEC_KERNELS", "served,lowc").split(",")
 WINDOW, WINDOWS = 20, 9
 
 import torch_neuronx  # noqa: F401
+
+# one process compiles 2 kernels x 2 depths x every T: more graphs than dynamo's default recompile limit
+torch._dynamo.config.cache_size_limit = 64
+torch._dynamo.config.recompile_limit = 64
 from sglang_neuron.backend import stack
 from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_FALLBACK
