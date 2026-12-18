@@ -260,6 +260,15 @@ spec:
             - {name: QWEN3_VL_PIXELS_U8_DIRECT, value: "1"}
             # the vision tower runs when the request reaches the scheduler, before its prefill is scheduled
             - {name: QWEN3_VL_VISION_EARLY, value: "1"}
+            # the three below together, one server at a time (control, candidate, control): image first token
+            # 98/89/97 ms on one node, 99/90/99 on another; text unchanged, gate pass.
+            # torch's intra-op threads in the tokenizer process: 96 by default, and each small tensor op of an image
+            # request (the shared-memory copy of its pixels) woke all of them, 4-11 ms instead of 0.5-1
+            - {name: QWEN3_VL_TOKENIZER_TORCH_THREADS, value: "1"}
+            # data-URL images start decoding when the chat request is parsed, under the chat template's render
+            - {name: QWEN3_VL_IMAGE_PREFETCH, value: "1"}
+            # the image processor takes the chat template's prompt ids instead of encoding the prompt a second time
+            - {name: QWEN3_VL_PROMPT_IDS, value: "1"}
             # 1 logs each vision tower call's time with a device sync before the prefill: costs ~3 ms of image first
             # token (127 vs 124 ms paired), so off
             - {name: QWEN3_VL_VISION_TIMING, value: "0"}
