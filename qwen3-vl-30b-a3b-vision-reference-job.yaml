@@ -33,6 +33,7 @@ spec:
               cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
               echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $(git rev-parse HEAD) — $(git log -1 --pretty=%s)"
               MODEL_DIR=$(python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID'))")
+              mkdir -p /cache/reference
               DUMP=/cache/reference/${GATE_DUMP}
               [ -s "$DUMP" ] && echo "GATE dump: $DUMP" && python3 -c "import json; print('   server:', repr(json.load(open('$DUMP'))[0]['answer']))" || { echo "no gate dump at $DUMP"; DUMP=""; }
               KEY=$( (sha256sum "media/${VISION_IMAGE:-cat_832x480.png}"; [ -n "${VISION_SERVED_SIZE:-}" ] && echo "$VISION_SERVED_SIZE"; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12)
