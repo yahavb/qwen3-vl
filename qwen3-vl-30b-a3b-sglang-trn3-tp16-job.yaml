@@ -166,6 +166,8 @@ spec:
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
             - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_LOAD_SCALAR, value: "1"}
+            # gate/up column tiles in the 16-row decode graph only (see the traffic job)
+            - {name: QWEN3_VL_MOE_GU_COLTILE, value: "1"}
             - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
             - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
