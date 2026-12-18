@@ -169,7 +169,7 @@ spec:
             - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_QKV_ICOL, value: "1"}
             - {name: QWEN3_VL_MOE_NORM_DMA_LOAD, value: "1"}
-            - {name: QWEN3_VL_MOE_LOAD_SPREAD, value: "1"}
+            - {name: QWEN3_VL_MOE_LOAD_SPREAD, value: "0"}
             - {name: QWEN3_VL_MOE_ATTN_HWDGE, value: "1"}
             - {name: NKI_ENABLE_TRACE_CACHE, value: "0"}
             - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
