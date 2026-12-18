@@ -248,6 +248,8 @@ spec:
             - {name: SGLANG_NEURON_DECODE_DIRECT_SUBMIT, value: "1"}
             # RoPE positions ride the step's single input upload. With the two above: 1 stream 233-236 -> 257 tok/s on two nodes, gate pass
             - {name: QWEN3_VL_ROPE_ONE_UPLOAD, value: "1"}
+            # one-exchange attention combine for 1-stream decode: 259.4 vs 256.9 tok/s (two nodes), 13 streams unchanged, gate pass
+            - {name: QWEN3_VL_MOE_ATTN_ONEXCHG, value: "1"}
             # image first token, one server at a time on one node (control, candidate, control): 104 / 98 / 108 ms,
             # text unchanged, same gate answer; all four below together.
             # the PNG decoder that QWEN3_VL_FAST_PNG uses (5.9 ms for the gate image against 11.5 for PIL)
