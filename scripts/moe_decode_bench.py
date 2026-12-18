@@ -40,6 +40,10 @@ from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_FALLBACK
 from sglang_neuron.models.qwen3_vl_moe import selective
 from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16, pack_expert_weights
+try:  # the one-token kernel (plugin commits that have it)
+    from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1
+except ImportError:
+    moe_lowc_t1 = None
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
 dev = torch.device("neuron", 0)
@@ -55,7 +59,12 @@ def lowc(x, gamma, rw, gu, dn, wpk):
     return LOWC(x, gamma.reshape(1, -1), rw, wpk, eps=EPS)
 
 
-FN = {"served": served, "lowc": lowc}
+def t1(x, gamma, rw, gu, dn, wpk):
+    return T1(x, gamma.reshape(1, -1), rw, wpk, eps=EPS)
+
+
+T1 = wrap_nki(moe_lowc_t1)[get_logical_nc_config()] if moe_lowc_t1 else None
+FN = {"served": served, "lowc": lowc, "t1": t1}
 
 
 def layer_weights(g):
@@ -168,6 +177,11 @@ for T in TOKENS:
             print(f"MOEDEC RESULT kernel={kern} T={T} per_layer_us={per:.1f} relrms_vs_fp32={acc:.2e} "
                   f"relrms_vs_fp32_scale_late={acc_late:.2e} tokens_routed_differently_by_rounding_order={flips} "
                   f"distinct_experts={distinct}", flush=True)
+    for kern in outs:
+        if kern != "lowc" and "lowc" in outs:
+            d = (outs[kern] - outs["lowc"]).abs()
+            print(f"MOEDEC RESULT T={T} {kern}_vs_lowc relrms={rel_rms(outs[kern], outs['lowc']):.2e} "
+                  f"max_abs={float(d.max()):.3e} lowc_max_abs={float(outs['lowc'].abs().max()):.3e}", flush=True)
     if "served" in outs and "lowc" in outs:
         print(f"MOEDEC RESULT T={T} lowc_vs_served_relrms={rel_rms(outs['lowc'], outs['served']):.2e}", flush=True)
 for (kern, T), per in sorted(summary.items(), key=lambda kv: (kv[0][1], kv[0][0])):
