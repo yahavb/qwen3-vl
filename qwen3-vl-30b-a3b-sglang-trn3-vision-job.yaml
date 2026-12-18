@@ -109,8 +109,8 @@ spec:
               python3 scripts/sglang_vision_client.py gate --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
                 --max-tokens "$GATE_TOKENS" --runs 3 --dump /tmp/gate_sglang.json || echo "GATE CLIENT FAILED"
               # the CPU reference job (qwen3-vl-30b-a3b-vision-reference-job.yaml) scores this answer from the node cache
-              mkdir -p /cache/reference && cp /tmp/gate_sglang.json "/cache/reference/gate_${PLUGIN_SHA}.json" && \
-                cp /tmp/gate_sglang.json /cache/reference/gate_latest.json && echo "GATE dump: /cache/reference/gate_${PLUGIN_SHA}.json"
+              mkdir -p /cache/reference && cp /tmp/gate_sglang.json "/cache/reference/gate_${PLUGIN_SHA}${GATE_TAG:-}.json" && \
+                cp /tmp/gate_sglang.json "/cache/reference/gate_latest${GATE_TAG:-}.json" && echo "GATE dump: /cache/reference/gate_${PLUGIN_SHA}${GATE_TAG:-}.json"
               grep -E "vision tower: [0-9.]+ ms" /tmp/sglang_server.log | tail -5 || true
               # GATE_BATCH=<n>: the gate prompt as n identical concurrent greedy requests, each against the 1-stream answer
               if [ -n "${GATE_BATCH:-}" ]; then
@@ -130,6 +130,14 @@ spec:
               python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
                 --concurrency 1 --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" --text-only --pad-words 390 \
                 || echo "BENCH FAILED"
+              # TRAFFIC_BENCH=1: the customer traffic profile, text-only streaming chat (1.2k in, 400 out) and moderation
+              # (500 in, 20 out) at each TRAFFIC_C level, closed loop (scripts/sglang_traffic_bench.py)
+              if [ "${TRAFFIC_BENCH:-0}" = "1" ]; then
+                t_mark "bench: traffic C=$TRAFFIC_C"
+                echo "════════ TRAFFIC BENCH ════════"
+                python3 scripts/sglang_traffic_bench.py --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                  --tokenizer "$MODEL_DIR" --concurrency $TRAFFIC_C --rounds "$TRAFFIC_ROUNDS" || echo "TRAFFIC FAILED"
+              fi
               grep -E "TP0\] .*vision tower: [0-9.]+ ms" /tmp/sglang_server.log | awk '{print $(NF-4)}' | sort -n | \
                 awk '{a[NR]=$1} END {if (NR) print "VISION tower calls=" NR " median_ms=" a[int((NR+1)/2)] " min_ms=" a[1] " max_ms=" a[NR]}' || true
               [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
@@ -153,7 +161,7 @@ spec:
               if [ "${RUN_REFERENCE:-1}" = "1" ]; then
                 t_mark "CPU reference (HF eager, $REF_DTYPE)"
                 echo "════════ CPU REFERENCE ════════"
-                REF=/cache/reference/vision_${REF_DTYPE}_${GATE_TOKENS}_$( (sha256sum media/cat_832x480.png; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12).json
+                REF=/cache/reference/vision_${REF_DTYPE}_${GATE_TOKENS}_$( (sha256sum "media/${VISION_IMAGE:-cat_832x480.png}"; [ -n "${VISION_SERVED_SIZE:-}" ] && echo "$VISION_SERVED_SIZE"; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12).json
                 mkdir -p /cache/reference
                 [ -s "$REF" ] && echo "REFERENCE cached: $REF" || \
                   python3 scripts/qwen3_vl_hf_reference.py --model-dir "$MODEL_DIR" --dtype "$REF_DTYPE" \
@@ -291,6 +299,17 @@ spec:
             - {name: SGLANG_NEURON_HOST_TRACE, value: "/tmp/host_trace"}
             - {name: SGLANG_NEURON_HOST_TRACE_RANKS, value: "0"}
             - {name: SGLANG_NEURON_HOST_TRACE_SPANS, value: "sglang_neuron.models.qwen3_vl_moe.vision.VisionEncoder.run,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.build_model_inputs,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.run_prefill"}
+            # VISION_IMAGE: the gate/bench image in media/ (default cat_832x480.png; the traffic profile: cat_512x295.jpg).
+            # VISION_SERVED_SIZE=WxH: the size the server resizes images to (the grid x 16), so the CPU reference matches
+            - {name: VISION_IMAGE, value: ""}
+            - {name: VISION_SERVED_SIZE, value: ""}
+            # QWEN3_VL_VISION_GRID=t,h,w in 16-px patches (default 1,30,52 = 832x480)
+            - {name: QWEN3_VL_VISION_GRID, value: ""}
+            # GATE_TAG: suffix of the gate dump files on the node cache, so jobs sharing a node keep their own
+            - {name: GATE_TAG, value: ""}
+            - {name: TRAFFIC_BENCH, value: "0"}
+            - {name: TRAFFIC_C, value: "1 6 13"}
+            - {name: TRAFFIC_ROUNDS, value: "3"}
             - {name: GATE_TOKENS, value: "128"}
             - {name: BENCH_C, value: "1 6 13"}
             - {name: GATE_BATCH, value: ""}

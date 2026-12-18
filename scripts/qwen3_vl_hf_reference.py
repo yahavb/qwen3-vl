@@ -28,12 +28,12 @@ from transformers import AutoProcessor, Qwen3VLMoeForConditionalGeneration  # no
 
 torch.set_num_threads(os.cpu_count() or 1)
 dtype = getattr(torch, args.dtype)
-print(f"REFERENCE image sha256={vision_prompt.image_sha256()} dtype={args.dtype} threads={torch.get_num_threads()}")
+print(f"REFERENCE image {vision_prompt.IMAGE} sha256={vision_prompt.image_sha256()} served_size={os.environ.get('VISION_SERVED_SIZE', '-')} dtype={args.dtype} threads={torch.get_num_threads()}")
 processor = AutoProcessor.from_pretrained(args.model_dir)
 t = time.time()
 model = Qwen3VLMoeForConditionalGeneration.from_pretrained(args.model_dir, dtype=dtype).eval()
 print(f"REFERENCE loaded in {time.time() - t:.0f}s")
-image = Image.open(vision_prompt.IMAGE).convert("RGB")
+image = vision_prompt.served_image()
 messages = [{"role": "user", "content": [{"type": "image", "image": image},
                                          {"type": "text", "text": vision_prompt.text()}]}]
 inputs = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True,

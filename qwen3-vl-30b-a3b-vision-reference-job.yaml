@@ -35,7 +35,7 @@ spec:
               MODEL_DIR=$(python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID'))")
               DUMP=/cache/reference/${GATE_DUMP}
               [ -s "$DUMP" ] && echo "GATE dump: $DUMP" && python3 -c "import json; print('   server:', repr(json.load(open('$DUMP'))[0]['answer']))" || { echo "no gate dump at $DUMP"; DUMP=""; }
-              KEY=$( (sha256sum media/cat_832x480.png; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12)
+              KEY=$( (sha256sum "media/${VISION_IMAGE:-cat_832x480.png}"; [ -n "${VISION_SERVED_SIZE:-}" ] && echo "$VISION_SERVED_SIZE"; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12)
               for DT in $REF_DTYPES; do
                 echo "════════ CPU REFERENCE $DT ════════"
                 OUT=/cache/reference/vision_${DT}_${GATE_TOKENS}_${KEY}_$(basename "${DUMP:-none}" .json).json
@@ -61,6 +61,9 @@ spec:
             - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
             - {name: GATE_DUMP, value: "gate_latest.json"}
             - {name: GATE_TOKENS, value: "128"}
+            # the gate image in media/ and the server's resize (WxH), as in the serving job
+            - {name: VISION_IMAGE, value: ""}
+            - {name: VISION_SERVED_SIZE, value: ""}
             - {name: REF_DTYPES, value: "bfloat16 float32"}
             - name: HF_TOKEN
               valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
