@@ -65,7 +65,10 @@ def make(n, B, torch_path=False):
     def run(x, cos, sin, table, update_idx, pos_ids, active_mask, max_context, *ws):
         from sglang_neuron.ops.attention.attention_decode_paged import PagedDecodeInputs
 
-        inputs = PagedDecodeInputs(table, update_idx, pos_ids, active_mask, max_context)
+        # QWEN3_VL_MOE_ATTN_BLKPRE=1: paged_decode_inputs' block index tables ride after the head tensors
+        blk_pre = ws[0] if len(ws) % NW else None
+        ws = ws[1:] if blk_pre is not None else ws
+        inputs = PagedDecodeInputs(table, update_idx, pos_ids, active_mask, max_context, blk_pre=blk_pre)
         h = x
         out = None
         for i in range(n):
@@ -101,6 +104,8 @@ for B in TOKENS:
     inp = paged_decode_inputs(block_table, slots, positions, kv_heads=1, q_heads=NQ, page=PAGE)
     cos, sin = rope_tables(B)
     head = [x, cos, sin, inp.table, inp.update_idx, inp.pos_ids, inp.active_mask, inp.max_context]
+    if getattr(inp, "blk_pre", None) is not None:
+        head.append(inp.blk_pre)
     # torch reference of one layer, on CPU copies of the caches (the call writes them)
     ref_w = [t.clone() for t in weights[:NW]]
     ref = make(1, B)(*head, *ref_w).float()
