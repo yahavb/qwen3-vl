@@ -29,6 +29,62 @@ FILLER = ("The quarterly operations review covered supply logistics, regional de
 
 _NONCE = f"{os.getpid()}-{time.time_ns() % 10**9}"
 
+# --prompts topics: each request's body is a different shuffle of sentences from many unrelated subjects, so concurrent
+# requests route to different experts as real traffic does (the filler prompts all route alike: 21.5 distinct experts
+# per layer at batch 8 against 44.8 for different topics, which flatters any change that depends on routing)
+TOPIC_SENTENCES = [
+    "A heat pump moves heat from cold outdoor air into a house by compressing a refrigerant.",
+    "The lighthouse keeper logged every passing ship by lamplight during the winter storms.",
+    "Bread dough rises because yeast ferments sugars and releases carbon dioxide gas.",
+    "The French Revolution began amid debt, food shortages, and anger at noble privilege.",
+    "A train covering 120 kilometres in one and a half hours averages 80 kilometres an hour.",
+    "To merge two sorted lists, walk both with two indices and always take the smaller head.",
+    "Hamlet hesitates to avenge his father, and the delay brings ruin to the Danish court.",
+    "Vaccines show the immune system a harmless piece of a pathogen so it can respond faster later.",
+    "TCP retransmits lost packets in order, while UDP lets a video player skip late frames.",
+    "Canberra was chosen as Australia's capital as a compromise between Sydney and Melbourne.",
+    "Plants turn sunlight, water, and carbon dioxide into sugar and release oxygen.",
+    "Marathon runners taper their training in the last weeks to arrive rested on race day.",
+    "The sky looks blue because air scatters short blue wavelengths more than red ones.",
+    "Bonds pay fixed interest, while stocks give a share of a company's profits and risk.",
+    "Glaciers carve U-shaped valleys as they grind slowly over bedrock for thousands of years.",
+    "In chess, controlling the centre early gives the pieces more room to move.",
+    "A mortgage spreads the cost of a house over decades, with interest charged on the balance.",
+    "Octopuses can change skin colour in a fraction of a second using pigment cells.",
+    "The printing press made books cheaper and helped spread new ideas across Europe.",
+    "Compound interest grows savings faster because interest is earned on past interest.",
+    "Volcanoes form where molten rock rises through cracks in the Earth's crust.",
+    "A good cover letter names the role, shows one concrete result, and stays under a page.",
+    "Jazz musicians improvise over chord changes, trading solos around the band.",
+    "Electric cars use regenerative braking to recover energy when slowing down.",
+    "The Roman aqueducts carried water over long distances using a gentle downhill slope.",
+    "Sourdough relies on wild yeast and lactic bacteria for its sour flavour.",
+    "A binary search halves the range each step, so it needs about log two of n comparisons.",
+    "Coral reefs bleach when warm water makes corals expel the algae that feed them.",
+    "Shakespeare's sonnets follow fourteen lines with a closing rhyming couplet.",
+    "Inflation erodes the buying power of cash held for a long time.",
+    "Bees communicate the direction of flowers with a waggle dance inside the hive.",
+    "The Silk Road linked China and the Mediterranean through a web of trading routes.",
+]
+
+
+def make_topic_prompts(tokenizer, n_tokens, count, tag, seed=0):
+    """count chat messages of about n_tokens tokens, each a different shuffle of TOPIC_SENTENCES."""
+    import random
+
+    rng = random.Random(seed)
+    out = []
+    for i in range(count):
+        head = f"Request {tag}-{_NONCE}-{i:05d}. Summarize the notes below and answer any question in them.\n"
+        msgs = [{"role": "user", "content": head}]
+        overhead = len(tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True))
+        sents = []
+        while len(tokenizer(" ".join(sents))["input_ids"]) < n_tokens - overhead:
+            sents.append(rng.choice(TOPIC_SENTENCES))
+        body = tokenizer.decode(tokenizer(" ".join(sents))["input_ids"][: max(1, n_tokens - overhead)])
+        out.append([{"role": "user", "content": head + body}])
+    return out
+
 
 def make_prompts(tokenizer, n_tokens, count, tag):
     """count distinct chat messages whose templated prompt is about n_tokens tokens."""
@@ -134,13 +190,16 @@ def main():
     ap.add_argument("--ttft-max", type=float, default=0.100)
     ap.add_argument("--tps-min", type=float, default=285.0)
     ap.add_argument("--label", default="sglang")
+    ap.add_argument("--prompts", choices=["filler", "topics"], default="filler",
+                    help="filler: one repeated report (routes alike); topics: shuffled sentences from many subjects")
     a = ap.parse_args()
 
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.tokenizer)
     n = sum(a.concurrency) * a.rounds + 2
-    chat_prompts = make_prompts(tok, a.chat_in, n, "chat")
-    mod_prompts = make_prompts(tok, a.mod_in, n, "mod")
+    mk = make_topic_prompts if a.prompts == "topics" else make_prompts
+    chat_prompts = mk(tok, a.chat_in, n, "chat")
+    mod_prompts = mk(tok, a.mod_in, n, "mod")
 
     # one request of each kind first, outside the measurement
     one_request(a.url, a.model, chat_prompts.pop(), 8)

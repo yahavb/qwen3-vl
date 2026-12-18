@@ -115,8 +115,13 @@ spec:
               if [ "${RUN_TRAFFIC:-0}" = "1" ]; then
                 t_mark "traffic (chat 1.2k/400, moderation 500/20, concurrency $TRAFFIC_CONC)"
                 echo "════════ TRAFFIC ════════"
-                python3 scripts/sglang_traffic_bench.py --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
-                  --tokenizer "$MODEL_DIR" --concurrency $TRAFFIC_CONC --rounds "${TRAFFIC_ROUNDS:-3}" --label sglang || echo "TRAFFIC FAILED"
+                # TRAFFIC_PROMPTS: filler (one repeated report; requests route alike) and/or topics (many subjects);
+                # decide routing-dependent changes on topics
+                for PR in ${TRAFFIC_PROMPTS:-filler}; do
+                  python3 scripts/sglang_traffic_bench.py --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                    --tokenizer "$MODEL_DIR" --concurrency $TRAFFIC_CONC --rounds "${TRAFFIC_ROUNDS:-3}" --prompts "$PR" \
+                    --label "sglang-$PR" || echo "TRAFFIC FAILED"
+                done
               fi
               if [ "${RUN_GSM8K:-0}" = "1" ]; then
                 t_mark "GSM8K ($GSM8K_N questions, few-shot, /v1/completions)"
@@ -192,6 +197,7 @@ spec:
             - {name: CLIENT_RUNS, value: "1"}
             - {name: RUN_CLIENT, value: "1"}
             - {name: RUN_TRAFFIC, value: "1"}
+            - {name: TRAFFIC_PROMPTS, value: "filler topics"}
             - {name: TRAFFIC_CONC, value: "1 6 13"}
             - {name: TRAFFIC_ROUNDS, value: "3"}
             - {name: RUN_GSM8K, value: "1"}
