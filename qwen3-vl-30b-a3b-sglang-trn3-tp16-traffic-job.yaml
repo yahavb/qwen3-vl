@@ -164,7 +164,7 @@ spec:
             - {name: BRANCH, value: "main"}
             - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
             - {name: PLUGIN_BRANCH, value: "qwen3-vl-moe-text"}
-            - {name: PLUGIN_REF, value: "7c4931c"}
+            - {name: PLUGIN_REF, value: "2863a03"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
             - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
@@ -186,6 +186,9 @@ spec:
             # prefill moe_cte DMAs on the hardware DGE (indirect ones stay software): GpSimd issued them, ~29 ms of a
             # 544-token prefill; trn3 first token 1 stream chat 1.2k 0.156 -> 0.137 s, moderation 500 0.116 -> 0.100 s
             - {name: QWEN3_VL_MOE_CTE_HWDGE, value: "1"}
+            # prefill: every 3rd moe_cte weight-load DMA issued from the Scalar queue (Sync was the issue bottleneck). trn3 first token at 1 stream
+            # chat 0.139 -> 0.132-0.134 s, moderation 0.100 -> 0.094-0.096 s on two nodes; every 2nd, 4th weaker. GSM8K-500 at 8 parallel same answers
+            - {name: QWEN3_VL_MOE_CTE_HWDGE_SPLIT, value: "3"}
             - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
             - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
             - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
