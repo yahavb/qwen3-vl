@@ -13,7 +13,7 @@ for V in "${VS[@]}"; do
   echo "ATTNDEC variant $name: ${kv:-production switches}"
   ( IFS=','; for p in $kv; do export "$p"; done
     ATTNDEC_VARIANT=$name ATTNDEC_OUT=/tmp/attndec_$name.pt timeout 2400 python3 scripts/attn_decode_bench.py \
-      2>&1 | grep -E "ATTNDEC|KMM attention (prior|K load)|Error|error:" | grep -v "^$" ) || echo "ATTNDEC $name EXIT $?"
+      2>&1 | grep -E "ATTNDEC|KMM attention (prior|K load|one-exchange)|Error|error:" | grep -v "^$" ) || echo "ATTNDEC $name EXIT $?"
   if [ -z "$first" ]; then first=$name; else
     python3 scripts/attn_decode_bench.py compare /tmp/attndec_$first.pt /tmp/attndec_$name.pt || true; fi
 done
