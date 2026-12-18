@@ -10,6 +10,9 @@
 # 1/8/16 and at 2k-16k contexts as well as the whole context (SGLANG_NEURON_DECODE_CONTEXTS). After the text client,
 # scripts/sglang_traffic_bench.py streams chat requests (1.2k tokens in, 400 out) and moderation requests (500 in,
 # 20 out) at 1, 6 and 13 concurrent requests, then GSM8K.
+# Prefill runs moe_cte on a ladder of static block counts by real tokens (SGLANG_NEURON_PREFILL_MOE_BLOCKS); a chunk
+# whose experts fill more blocks reruns on the full graph from a copy of its launch inputs, so answers stay exact
+# (GSM8K 0.970, the same answers as without the ladder, also with every prefill forced to overflow).
 # Launch:
 #   kubectl delete job qwen3-vl-30b-a3b-sglang-trn3-tp16-traffic --ignore-not-found
 #   kubectl apply -f qwen3-vl-30b-a3b-sglang-trn3-tp16-traffic-job.yaml
@@ -156,7 +159,7 @@ spec:
             - {name: BRANCH, value: "main"}
             - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
             - {name: PLUGIN_BRANCH, value: "qwen3-vl-moe-text"}
-            - {name: PLUGIN_REF, value: ""}
+            - {name: PLUGIN_REF, value: "a9e9a54"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
             - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
@@ -196,6 +199,8 @@ spec:
             - {name: KEEP_ALIVE_S, value: "0"}
             # decode graphs at 2k-16k contexts too: decode attention reads its graph's whole context
             - {name: SGLANG_NEURON_DECODE_CONTEXTS, value: "2048,4096,8192,16384"}
+            # prefill block ladder: bucket:max real tokens:moe_cte blocks; a chunk that fills more reruns on the full graph
+            - {name: SGLANG_NEURON_PREFILL_MOE_BLOCKS, value: "512:512:140,1024:600:136,1024:1024:160,2048:1400:172,2048:2048:224"}
             - name: HF_TOKEN
               valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
       volumes:
