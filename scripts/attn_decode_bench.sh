@@ -16,7 +16,7 @@ for V in "${VS[@]}"; do
     export TORCH_NEURONX_NEFF_CACHE_DIR=/tmp/attndec_cache/$name/neff TORCH_NEURONX_HLO_CACHE_DIR=/tmp/attndec_cache/$name/hlo \
       NKI_COMPILE_CACHE_URL=/tmp/attndec_cache/$name/nki
     ATTNDEC_VARIANT=$name ATTNDEC_OUT=/tmp/attndec_$name.pt timeout 2400 python3 scripts/attn_decode_bench.py \
-      2>&1 | grep -E "ATTNDEC|KMM attention (prior|K load|one-exchange)|Error|error:" | grep -v "^$" ) || echo "ATTNDEC $name EXIT $?"
+      2>&1 | grep -E "ATTNDEC|KMM attention (prior|K load|one-exchange|qkv sendrecv)|Error|error:" | grep -v "^$" ) || echo "ATTNDEC $name EXIT $?"
   if [ -z "$first" ]; then first=$name; else
     python3 scripts/attn_decode_bench.py compare /tmp/attndec_$first.pt /tmp/attndec_$name.pt || true; fi
 done
