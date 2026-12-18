@@ -234,11 +234,7 @@ spec:
             # decode graphs at 2k-16k contexts too: decode attention reads its graph's whole context
             - {name: SGLANG_NEURON_DECODE_CONTEXTS, value: "2048,4096,8192,16384"}
             # prefill block ladder: bucket:max real tokens:moe_cte blocks; a chunk that fills more reruns on the full graph
-            # 2048:1280:171: the 1.2k-token chat prompt reduces 1280 rows instead of 1408 (QWEN3_VL_PREFILL_AR_REAL); blocks
-            # differ from the 1400 rung because the rung is found by its block count. First token at 1 stream chat
-            # 0.128-0.131 -> 0.126-0.127 s (two nodes, three runs), 0 reruns
-
-            - {name: SGLANG_NEURON_PREFILL_MOE_BLOCKS, value: "512:512:140,1024:600:136,1024:1024:160,2048:1280:171,2048:1400:172,2048:2048:224"}
+            - {name: SGLANG_NEURON_PREFILL_MOE_BLOCKS, value: "512:512:140,1024:600:136,1024:1024:160,2048:1400:172,2048:2048:224"}
             - name: HF_TOKEN
               valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
       volumes:

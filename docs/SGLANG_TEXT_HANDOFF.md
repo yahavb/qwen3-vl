@@ -16,7 +16,7 @@ Use it to port this work into the other sglang-neuron branches: Muse Glimmer, an
 |---|---|---|
 | decode tok/s per request at 1 / 6 / 13 streams | 225 / 100 / 68 | 240 / 112 / 77 |
 | decode step at 1 / 6 / 13 streams | 4.44 / 10.0 / 14.7 ms | 4.17 / 8.00 / 11.49 ms |
-| chat first token at 1 stream (1,243 tokens in) | ~0.136 s | 0.126–0.127 s |
+| chat first token at 1 stream (1,243 tokens in) | ~0.136 s | 0.128–0.130 s |
 | moderation first token at 1 stream (544 tokens in) | ~0.097 s | 0.091–0.092 s |
 | chat first token at 6 / 13 streams | | 0.360 / 0.658 s |
 | GSM8K-500 at 16 parallel | 0.932 | 0.928 (inside run-to-run noise) |
@@ -58,7 +58,7 @@ All of these are set in the traffic job. Values are as set there.
 - `QWEN3_VL_MOE_ATTN_HWDGE=1`: attention loads use the hardware DMA path.
 
 ### Prefill (first token)
-- `SGLANG_NEURON_PREFILL_MOE_BLOCKS=512:512:140,1024:600:136,1024:1024:160,2048:1280:171,2048:1400:172,2048:2048:224`: a prefill ladder of `bucket:max_real_tokens:expert_blocks`. A prompt runs on the smallest rung that fits, and if its experts need more blocks it reruns on the full graph. The 1,280 rung serves the 1.2k-token chat prompt, and a rung's row count is looked up by its block count.
+- `SGLANG_NEURON_PREFILL_MOE_BLOCKS=512:512:140,1024:600:136,1024:1024:160,2048:1400:172,2048:2048:224`: a prefill ladder of `bucket:max_real_tokens:expert_blocks`. A prompt runs on the smallest rung that fits, and if its experts need more blocks it reruns on the full graph. The 1.2k-token chat prompt runs on the 1,400 rung. A rung's row count is looked up by its block count, so two rungs in one bucket need different block counts.
 - `QWEN3_VL_MOE_CTE_HWDGE=1`, `QWEN3_VL_MOE_CTE_HWDGE_SPLIT=3`: prefill expert weight loads use the hardware DMA path, with every 3rd load issued from the Scalar queue.
 - `QWEN3_VL_PREFILL_AR_REAL=1`: prefill all-reduces only the real-token rows, rounded up to 128, not the padded bucket.
 - `QWEN3_VL_MOE_AFF_ONEHOT=1`: prefill routing weights come from a one-hot compare instead of a scatter, which removes a chain of indirect copies.
@@ -101,6 +101,7 @@ All of these are set in the traffic job. Values are as set there.
   - a separate buffer per expert in that map;
   - running o_proj straight from the per-head attention output;
   - writing all-reduced rows back in place;
+  - a 1,280 rung (`2048:1280:171`, reverted from main): chat first token 0.128–0.130 -> 0.126–0.127 s with no reruns, but the 6-example, prefix-cache-off GSM8K-500 gate changed 10 of 500 answers (0.932 with it, 0.924 without);
   - splitting each prefill all-reduce into 2 or 4 parts (plugin branch `q3vl-arsplit`, `QWEN3_VL_PREFILL_AR_SPLIT`). Two parts gained 1–2 ms over the 1,408-row setup, but nothing on top of the 1,280 rung: 0.127 / 0.093 s against 0.126–0.127 / 0.091–0.092 s on node 59. Four parts was slower, 0.132 / 0.096 s.
 - fp8 experts (branch `q3vl-fp8`, plugin 7d48298): 7.14 / 10.72 ms at 6 / 13 streams, but no gain at 1 stream. Off by user decision.
 
@@ -111,7 +112,6 @@ All of these are set in the traffic job. Values are as set there.
 
 ## In flight when this was written
 
-- The long-prompt accuracy gate for the 1,280 rung is running: GSM8K-500 at 8 parallel, 6 worked examples per prompt (about 1.1–1.25k tokens), prefix cache off. It compares the ladder with and without the rung. If any answer differs, `bf900ee` gets reverted.
 - Speculative decoding is at the study stage. The plan is to reuse SGLang core's spec-decoding loop, likely with a Qwen3-0.6B draft. The plugin adds only the Neuron parts: verify graphs for k+1 tokens per row, the draft graphs, and KV cache handling for those shapes. This is the one path that could close most of the decode gap at 13 streams.
 
-A good pause point is once the split all-reduce and the 1,280 rung check either ship or are dropped. At that point the branch head and the traffic job together are the port target.
+The branch head and the traffic job together are the port target.
