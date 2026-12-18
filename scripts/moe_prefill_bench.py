@@ -72,6 +72,13 @@ def _hybrid_kernel():
 
     @nki.jit(mode="trace")
     def kernel(conditions, hidden_states, affinities, gate_up, down, token_position_to_id, block_to_expert):
+        # SGLANG_NEURON_MOE_HYBRID_HWDGE=1: the plugin's weight loads on hardware DGE (a no-op context otherwise)
+        from sglang_neuron.ops.moe.moe_cte_bf16 import hybrid_weight_hwdge
+
+        with hybrid_weight_hwdge():
+            return _call(conditions, hidden_states, affinities, gate_up, down, token_position_to_id, block_to_expert)
+
+    def _call(conditions, hidden_states, affinities, gate_up, down, token_position_to_id, block_to_expert):
         return blockwise_mm_baseline_shard_intermediate_hybrid(
             conditions, hidden_states, affinities, gate_up, down, block_size=HYB_BLOCK,
             token_position_to_id=token_position_to_id, block_to_expert=block_to_expert, num_static_block=0,
