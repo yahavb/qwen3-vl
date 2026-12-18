@@ -89,12 +89,23 @@ spec:
 
               t_mark "sglang serve: load + compile + warmup"
               echo "════════ SGLANG SERVE (TP=$TP_DEGREE EP=$EP_DEGREE, image input) ════════"
+              # a server above 4k context: decode graphs of 1 and 13 rows over a 4096 and the whole context only
+              # (LONG_DECODE_BS, LONG_DECODE_LADDER; empty LONG_DECODE_BS keeps the plugin's ladder). 32k, staggered
+              # traffic: 1 stream 263.4 -> 288.0 tok/s, moderation 127 -> 120 ms, 13 streams 72.3 -> 92.7 a stream,
+              # CPU fp32 gate 45/48, CE 0.243 (= baseline). More short-context decode graphs crash the 32k server
+              # (docs/TRAFFIC_LOOP.md in sglang-neuron)
+              DECODE_ARGS=""
+              if [ "$CONTEXT_LENGTH" -gt 4096 ] && [ -n "${LONG_DECODE_BS:-}" ]; then
+                DECODE_ARGS="--cuda-graph-bs-decode $LONG_DECODE_BS"
+                export SGLANG_NEURON_DECODE_CONTEXT_LADDER="${SGLANG_NEURON_DECODE_CONTEXT_LADDER:-$LONG_DECODE_LADDER}"
+                echo "decode graphs: $DECODE_ARGS, contexts below the whole one: $SGLANG_NEURON_DECODE_CONTEXT_LADDER"
+              fi
               python3 -m sglang.launch_server --model-path "$MODEL_DIR" --served-model-name "$SERVED_NAME" \
                 --host 127.0.0.1 --port 30000 \
                 --tp-size "$TP_DEGREE" --ep-size "$EP_DEGREE" --context-length "$CONTEXT_LENGTH" \
                 --chunked-prefill-size "$CHUNK" --max-running-requests "$MAX_RUNNING" \
                 --max-total-tokens "$MAX_TOTAL_TOKENS" --mem-fraction-static "$MEM_FRACTION" \
-                ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/sglang_server.log) 2>&1 &
+                $DECODE_ARGS ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/sglang_server.log) 2>&1 &
               SERVER=$!
               for _ in $(seq 1 720); do  # up to 2h for compile
                 curl -sf http://127.0.0.1:30000/health >/dev/null 2>&1 && break
@@ -210,6 +221,8 @@ spec:
             - {name: MAX_TOTAL_TOKENS, value: "32768"}
             - {name: MEM_FRACTION, value: "0.8"}
             - {name: EXTRA_SERVER_ARGS, value: ""}
+            - {name: LONG_DECODE_BS, value: "1 13"}
+            - {name: LONG_DECODE_LADDER, value: "4096"}
             # decode experts in moe_tkg selective mode: each token reads its 8 experts, not all 128 (needs EP 1).
             # trn2 TP4: 22.09 -> 83.44 tok/s, TTFT 0.176 -> 0.121 s, GSM8K-100 0.98
             - {name: QWEN3_VL_MOE_SELECTIVE_DECODE, value: "1"}
