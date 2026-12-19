@@ -299,6 +299,14 @@ spec:
             - {name: QWEN3_VL_MOE_T1_RESID, value: "1"}
             # LM head + greedy pick per core (batch <= 8, greedy, no top logprobs; same tokens): 1 stream 279.3 vs 273.0 same node, 279.6 on a second node; first token, 6 and 13 streams unchanged; gate pass
             - {name: QWEN3_VL_LM_HEAD_GREEDY, value: "1"}
+            # Constrained decoding (forced tool calls, json_schema) on the device sampler, opt-in: uncomment both. The
+            # overlap schedule stays on (no --disable-overlap-schedule). Greedy answers token-identical to the host sampler
+            # on 13/13 constrained requests; forced tool calls 156 / 91 / 71 tok/s at 1 / 6 / 13 streams, first token
+            # 142-211 ms (host sampler 115 / 69 tok/s at 1 / 6). Tool arguments are checked against the schema only for
+            # tools sent with "strict": true. The flag turns QWEN3_VL_LM_HEAD_GREEDY's fused head off (sglang-neuron
+            # docs/TRAFFIC_LOOP.md, Customer asks). Test: scripts/sglang_grammar_bench.py check / bench.
+            # - {name: SGLANG_NEURON_DEVICE_GRAMMAR, value: "1"}
+            # - {name: SGLANG_NEURON_SAMPLER, value: "topk_topp"}
             # 1-token MoE kernel without the cross-core exchange (each core's partial of the whole row, the graph all-reduce sums 32): 1 stream 280.18 vs 279.37 same node, 280.38 vs 279.1-279.9 on a second node; 13 streams flat; gate pass
             - {name: QWEN3_VL_MOE_T1_NOX, value: "1"}
             # attention decode split across the two cores by query head (no QKV exchange, no context merge): 1 stream 281.99 vs 280.4 (.22), 284.13 (.9), 283.40 with R4 (.59); 6 and 13 streams flat; gate pass
