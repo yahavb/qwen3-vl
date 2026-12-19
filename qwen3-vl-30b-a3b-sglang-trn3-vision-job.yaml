@@ -225,7 +225,7 @@ spec:
             - {name: MAX_TOTAL_TOKENS, value: "32768"}
             - {name: MEM_FRACTION, value: "0.8"}
             - {name: EXTRA_SERVER_ARGS, value: ""}
-            - {name: LONG_DECODE_BS, value: "1 2 3 6 13"}
+            - {name: LONG_DECODE_BS, value: "1 2 3 4 6 13"}
             - {name: LONG_DECODE_LADDER, value: "2048,4096"}
             # decode experts in moe_tkg selective mode: each token reads its 8 experts, not all 128 (needs EP 1).
             # trn2 TP4: 22.09 -> 83.44 tok/s, TTFT 0.176 -> 0.121 s, GSM8K-100 0.98
