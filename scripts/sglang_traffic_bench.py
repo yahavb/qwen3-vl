@@ -172,6 +172,10 @@ def main():
         again = one_request(a.url, a.model, check_prompts[0], a.chat_out, seed=1000)["text"]
         print(f"TRAFFIC {a.label} sample-check n={len(answers)} sample={a.sample} repeat_identical={again == answers[0]['text']} "
               f"distinct={len(set(x['text'] for x in answers))}", flush=True)
+        import hashlib
+        print(f"TRAFFIC {a.label} sample-check answers " + " ".join(
+            f"{x['seed']}:{x['tokens']}:{hashlib.md5(x['text'].encode()).hexdigest()[:10]}" for x in answers), flush=True)
+        print(f"TRAFFIC {a.label} sample-check first {answers[0]['text'][:160]!r}", flush=True)
         if a.dump:
             with open(a.dump, "w") as f:
                 json.dump(answers, f)
