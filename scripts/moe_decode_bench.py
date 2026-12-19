@@ -39,7 +39,10 @@ from sglang_neuron.backend import stack
 from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_FALLBACK
 from sglang_neuron.models.qwen3_vl_moe import selective
-from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16, pack_expert_weights
+from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16, pack_expert_weights, quantize_packed_fp8
+# MOEDEC_FP8=1: lowc reads the e4m3fn packed copy (quantize_packed_fp8, the serving job's QWEN3_VL_MOE_LOWC_FP8=1,
+# PART=all) with its two per-layer scales; the other kernels keep bf16
+FP8 = os.environ.get("MOEDEC_FP8", "0") == "1"
 try:  # the one-token kernel (plugin commits that have it)
     from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1
 except ImportError:
@@ -55,7 +58,13 @@ def served(x, gamma, rw, gu, dn, wpk):
                                      norm_topk_prob=True)
 
 
+SCALES = {}  # "all" -> (gate/up scale, down scale) of every layer
+
+
 def lowc(x, gamma, rw, gu, dn, wpk):
+    if FP8:
+        s_gu, s_dn = SCALES["all"]
+        return LOWC(x, gamma.reshape(1, -1), rw, wpk, eps=EPS, fp8_gu_scale=s_gu, fp8_dn_scale=s_dn)
     return LOWC(x, gamma.reshape(1, -1), rw, wpk, eps=EPS)
 
 
@@ -72,7 +81,13 @@ def layer_weights(g):
     rw = (torch.randn(H, E, generator=g) * 0.05).to(torch.bfloat16)  # router [H, E] (served layout)
     gu = (torch.randn(E, H, 2, I, generator=g) * 0.02).to(torch.bfloat16)
     dn = (torch.randn(E, I, H, generator=g) * 0.02).to(torch.bfloat16)
-    return [gamma, rw, gu, dn, pack_expert_weights(gu, dn)]  # lowc reads the packed copy
+    packed = pack_expert_weights(gu, dn)
+    if FP8:
+        # one scale pair for every layer (the random layers share their distribution): powers of two above amax / 448
+        q, sc = quantize_packed_fp8(packed, 2 * I * (H // 128), scales=SCALES.get("all"))
+        SCALES.setdefault("all", sc)
+        packed = q
+    return [gamma, rw, gu, dn, packed]  # lowc reads the packed copy
 
 
 def reference(x, gamma, rw, gu, dn, scale_late=False):
