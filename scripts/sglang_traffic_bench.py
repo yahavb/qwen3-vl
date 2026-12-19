@@ -217,6 +217,15 @@ def main():
             r = one_request(a.url, a.model, msgs, a.chat_out, seed=1000 + i)
             answers.append({"seed": 1000 + i, "tokens": r["tokens"], "text": r["text"]})
         again = one_request(a.url, a.model, check_prompts[0], a.chat_out, seed=1000)["text"]
+        # the same repeat after POST /flush_cache: a cold prefill, as the first answer had
+        u = urllib.parse.urlparse(a.url)
+        fc = http.client.HTTPConnection(u.hostname, u.port, timeout=60)
+        fc.request("POST", "/flush_cache")
+        flushed_ok = fc.getresponse().status == 200
+        fc.close()
+        cold = one_request(a.url, a.model, check_prompts[0], a.chat_out, seed=1000)["text"]
+        print(f"TRAFFIC {a.label} sample-check repeat after flush_cache (ok={flushed_ok}): "
+              f"identical={cold == answers[0]['text']}", flush=True)
         print(f"TRAFFIC {a.label} sample-check n={len(answers)} sample={a.sample} repeat_identical={again == answers[0]['text']} "
               f"distinct={len(set(x['text'] for x in answers))}", flush=True)
         import hashlib
