@@ -236,11 +236,12 @@ spec:
             # decode batches of 8..16 tokens run moe_lowc_bf16 (each distinct expert loaded once for all tokens):
             # trn3 TP16 13 streams 71.4 -> 95.8 tok/s a stream; batched gate answers score as the old path's (fp32 CPU)
             - {name: QWEN3_VL_MOE_LOWC_DECODE, value: "1"}
-            # the lowc decode experts' gate/up as float8_e4m3fn (down stays bf16): 6 streams 133.2 -> 141.1, 13 streams
-            # 98.7 -> 102.8 tok/s a stream; teacher-forced on 417 CPU fp32 tokens: 411/417 both, CE 0.168 -> 0.171
-            # (paired 95% interval -0.0005..+0.0063, within noise)
+            # the lowc decode experts as float8_e4m3fn (gate/up and down): bf16 -> fp8 6 streams 132.0 -> 143.4, 7 streams
+            # 126.6 -> 137.6, 13 streams 98.6 -> 107.0 tok/s a stream (gate/up only: 141.2 / 133.0 / 102.9);
+            # teacher-forced on 417 CPU fp32 tokens over 5 prompts: 411/417 (bf16 411), CE 0.1696 (bf16 0.1678,
+            # paired 95% interval -0.0018..+0.0052, within noise)
             - {name: QWEN3_VL_MOE_LOWC_FP8, value: "1"}
-            - {name: QWEN3_VL_MOE_LOWC_FP8_PART, value: "gu"}
+            - {name: QWEN3_VL_MOE_LOWC_FP8_PART, value: "all"}
             - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
             - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
             - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
