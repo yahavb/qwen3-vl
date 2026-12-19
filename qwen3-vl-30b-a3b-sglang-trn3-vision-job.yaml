@@ -260,6 +260,10 @@ spec:
             # rows: n=1 gave 229.1 at 1 stream; n=7 on full fp8: 6 streams 143.4 / 143.4 -> 144.3 / 145.5, 1 / 7 / 13
             # streams unchanged; 1-request gate token-identical, 6-request batch gate same split as n=1 (1/6, a comma)
             - {name: QWEN3_VL_MOE_ATTN_PE_KT, value: "7"}
+            # even decode batches up to n split their rows across the two cores in attention_tkg (whole context per
+            # core, no softmax exchange): 6 streams 145.6 -> 150.0 / 149.6 / 149.8 over three runs, 1 / 7 / 13 unchanged;
+            # teacher-forced 411/417 CE 0.1703 (default 410/417 0.1699), 6-request batch gate same as the default
+            - {name: QWEN3_VL_MOE_ATTN_BSHARD, value: "6"}
             # attention QKV / O weight loads on hardware DMA queues: all three 226.6 -> 234.7 and 227.2 -> 235.3 tok/s
             # (two paired runs, gate pass); 13 streams unchanged (100.05 vs 100.08 tok/s a stream)
             - {name: QWEN3_VL_MOE_ATTN_HWDGE, value: "1"}
