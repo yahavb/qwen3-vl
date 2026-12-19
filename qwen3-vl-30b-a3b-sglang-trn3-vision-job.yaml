@@ -301,8 +301,8 @@ spec:
             - {name: QWEN3_VL_LM_HEAD_GREEDY, value: "1"}
             # Constrained decoding (forced tool calls, json_schema) on the device sampler, opt-in: uncomment both. The
             # overlap schedule stays on (no --disable-overlap-schedule). Greedy answers token-identical to the host sampler
-            # on 13/13 constrained requests; forced tool calls 156 / 91 / 71 tok/s at 1 / 6 / 13 streams, first token
-            # 142-211 ms (host sampler 115 / 69 tok/s at 1 / 6). Tool arguments are checked against the schema only for
+            # on 13/13 constrained requests; forced tool calls 175.6 / 102.5 / 76.4 tok/s at 1 / 6 / 13 streams, first token
+            # 133-198 ms (host sampler 115 / 69 tok/s at 1 / 6). Tool arguments are checked against the schema only for
             # tools sent with "strict": true. The flag turns QWEN3_VL_LM_HEAD_GREEDY's fused head off (sglang-neuron
             # docs/TRAFFIC_LOOP.md, Customer asks). Test: scripts/sglang_grammar_bench.py check / bench.
             # - {name: SGLANG_NEURON_DEVICE_GRAMMAR, value: "1"}
