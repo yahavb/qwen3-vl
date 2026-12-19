@@ -31,12 +31,13 @@ if len(sys.argv) > 2 and sys.argv[1] == "compare":
     raise SystemExit(0)
 
 H, NQ, D, PAGE, EPS = 2048, 2, 128, 128, 1e-6
-LAYERS = int(os.environ.get("ATTNDEC_LAYERS", "8"))
+LAYER_SET = [int(x) for x in os.environ.get("ATTNDEC_LAYERS", "8").split(",")]
+LAYERS = max(LAYER_SET)
 TOKENS = [int(t) for t in os.environ.get("ATTNDEC_TOKENS", "1").split(",")]
 CTX = int(os.environ.get("ATTNDEC_CTX", "2048"))
 POS = int(os.environ.get("ATTNDEC_POS", "1400"))
 POOL_PAGES = 257
-WINDOW, WINDOWS = 20, 9
+WINDOW, WINDOWS = int(os.environ.get("ATTNDEC_WINDOW", "20")), int(os.environ.get("ATTNDEC_WINDOWS", "9"))
 
 import torch_neuronx  # noqa: F401
 
@@ -110,7 +111,7 @@ for B in TOKENS:
     ref_w = [t.clone() for t in weights[:NW]]
     ref = make(1, B)(*head, *ref_w).float()
     res = {}
-    for n in (1, LAYERS):
+    for n in [1] + LAYER_SET:
         args = [t.to(dev) for t in head] + dev_w[:NW * n]
         fn = torch.compile(make(n, B), backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
                            options=dict(_NO_EAGER_FALLBACK))
@@ -151,6 +152,8 @@ for B in TOKENS:
         print("ATTNDEC " + json.dumps(dict(B=B, layers=n, built_s=round(built, 1), us=round(res[n], 1),
                                            spread_us=round(max(times) - min(times), 1))), flush=True)
     per = (res[LAYERS] - res[1]) / (LAYERS - 1)
+    for n in LAYER_SET:
+        print(f"ATTNDEC B={B} slope 1->{n} layers {(res[n] - res[1]) / (n - 1):.2f} us a layer", flush=True)
     summary[B] = round(per, 2)
     print(f"ATTNDEC B={B} per-layer {per:.2f} us", flush=True)
 print("ATTNDEC summary " + json.dumps(dict(variant=os.environ.get("ATTNDEC_VARIANT", ""), per_layer_us=summary)),
