@@ -256,8 +256,10 @@ spec:
             - {name: QWEN3_VL_MOE_LOAD_SPREAD, value: "1"}
             # moe_lowc_bf16 from 1 decode token (not 8): 1 stream 225.7 -> 228.9 tok/s paired, gate pass
             - {name: QWEN3_VL_MOE_LOWC_MIN_TOKENS, value: "1"}
-            # 1-stream decode attention loads K with a gather + PE transpose, not the DMA transpose: with the above 229.1
-            - {name: QWEN3_VL_MOE_ATTN_PE_KT, value: "1"}
+            # decode attention loads K with a gather + PE transpose, not the DMA transpose, for batches of at most n
+            # rows: n=1 gave 229.1 at 1 stream; n=7 on full fp8: 6 streams 143.4 / 143.4 -> 144.3 / 145.5, 1 / 7 / 13
+            # streams unchanged; 1-request gate token-identical, 6-request batch gate same split as n=1 (1/6, a comma)
+            - {name: QWEN3_VL_MOE_ATTN_PE_KT, value: "7"}
             # attention QKV / O weight loads on hardware DMA queues: all three 226.6 -> 234.7 and 227.2 -> 235.3 tok/s
             # (two paired runs, gate pass); 13 streams unchanged (100.05 vs 100.08 tok/s a stream)
             - {name: QWEN3_VL_MOE_ATTN_HWDGE, value: "1"}
