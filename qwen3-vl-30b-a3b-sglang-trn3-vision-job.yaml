@@ -264,6 +264,10 @@ spec:
             # core, no softmax exchange): 6 streams 145.6 -> 150.0 / 149.6 / 149.8 over three runs, 1 / 7 / 13 unchanged;
             # teacher-forced 411/417 CE 0.1703 (default 410/417 0.1699), 6-request batch gate same as the default
             - {name: QWEN3_VL_MOE_ATTN_BSHARD, value: "6"}
+            # the lowc router reads bf16(x * gamma) so expert selection does not wait for the norm (rstd applied in the
+            # affinity exp): 6 streams 152.2 / 152.6 (default 149.6-151.6), 13 streams 108.2 / 108.0 (107.0-107.2);
+            # teacher-forced 411/417 CE 0.1687 (default 0.1703); 13-request batch gate 1/13 as the default
+            - {name: QWEN3_VL_LOWC_ROUTE_EARLY, value: "1"}
             # attention QKV / O weight loads on hardware DMA queues: all three 226.6 -> 234.7 and 227.2 -> 235.3 tok/s
             # (two paired runs, gate pass); 13 streams unchanged (100.05 vs 100.08 tok/s a stream)
             - {name: QWEN3_VL_MOE_ATTN_HWDGE, value: "1"}
