@@ -80,8 +80,27 @@ def _valid(args):
     return "ok"
 
 
+ENUM_SCHEMA = {"type": "object", "properties": {"animal": {"type": "string", "enum": ["zebra", "quokka"]},
+                                               "legs": {"type": "integer"}},
+               "required": ["animal", "legs"], "additionalProperties": False}
+
+
 def check(a, prompts, sampling):
     out = []
+    # a schema the model would not follow unprompted: only a working mask gives {"animal": "zebra"|"quokka", ...}
+    body = {"model": a.model, "max_tokens": 40, "stream": False, **sampling,
+            "messages": [{"role": "user", "content": "Name your favourite bird. Answer in one word."}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": ENUM_SCHEMA}}}
+    resp = _post(a.url, body)
+    raw = resp.read()
+    text = json.loads(raw)["choices"][0]["message"].get("content") if resp.status == 200 else raw[:300]
+    try:
+        obj = json.loads(text)
+        ok = obj.get("animal") in ("zebra", "quokka") and isinstance(obj.get("legs"), int) and len(obj) == 2
+    except Exception:  # noqa: BLE001
+        ok = False
+    print(f"CHECK enum: {'ok' if ok else 'VIOLATED'} {text!r:.200}")
+    out.append({"kind": "enum", "verdict": "ok" if ok else "violated", "text": text})
     for kind in ("tool", "json"):
         for i in range(a.check_requests):
             resp = _post(a.url, _body(a.model, _messages(prompts, i), kind, a.check_tokens, False, sampling))
@@ -192,7 +211,7 @@ def main():
     p.add_argument("--tokenizer", required=True)
     p.add_argument("--chat-in", type=int, default=1200)
     p.add_argument("--check-requests", type=int, default=4)
-    p.add_argument("--check-tokens", type=int, default=400)
+    p.add_argument("--check-tokens", type=int, default=800)
     p.add_argument("--bench-tokens", type=int, default=400)
     p.add_argument("--concurrency", type=int, nargs="+", default=[1, 6, 13])
     p.add_argument("--rounds", type=int, default=3)
