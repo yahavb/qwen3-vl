@@ -135,13 +135,16 @@ def main():
     ap.add_argument("--stagger", action="store_true",
                     help="spread the streams' starts evenly over one request's duration (measured at 1 stream before "
                          "the levels), so requests arrive spread out as in steady traffic instead of all at once")
+    ap.add_argument("--mixed", action="store_true",
+                    help="after each level c > 1, also run c - 1 chat streams with one moderation call after another "
+                         "alongside, and report moderation end to end as one request among c in flight")
     a = ap.parse_args()
 
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.tokenizer)
     n = sum(a.concurrency) * a.rounds + 4
-    chat_prompts = make_prompts(tok, a.chat_in, n, "chat")
-    mod_prompts = make_prompts(tok, a.mod_in, n, "mod")
+    chat_prompts = make_prompts(tok, a.chat_in, 2 * n if a.mixed else n, "chat")
+    mod_prompts = make_prompts(tok, a.mod_in, n + (80 * len(a.concurrency) if a.mixed else 0), "mod")
 
     # one request of each kind first, outside the measurement
     one_request(a.url, a.model, chat_prompts.pop(), 8)
@@ -171,6 +174,36 @@ def main():
               f"e2e_p90={pct([r['e2e'] for r in res], 90):.3f} ttft_p50={pct([r['ttft'] for r in res], 50):.3f}", flush=True)
         for e in err[:3]:
             print(f"TRAFFIC {a.label} moderation conc={c} error: {e}", flush=True)
+        if a.mixed and c > 1:
+            mixed_level(a, chat_prompts, mod_prompts, c, chat_s)
+
+
+def mixed_level(a, chat_prompts, mod_prompts, c, chat_s):
+    """The customer's real mix: c - 1 chat streams decoding while one moderation call after another is sent, so each
+    moderation call is measured as one request among c in flight (not c moderation calls arriving together)."""
+    box = {}
+    gap = chat_s / c if chat_s else 0.0
+
+    def chat():
+        box["chat"] = run_level(a.url, a.model, chat_prompts, a.chat_out, c - 1, a.rounds, gap)
+
+    th = threading.Thread(target=chat)
+    th.start()
+    time.sleep(gap * (c - 1) + 0.5)  # every chat stream started and past its prefill
+    mod, err = [], []
+    while th.is_alive():
+        try:
+            mod.append(one_request(a.url, a.model, mod_prompts.pop(), a.mod_out))
+        except Exception as e:  # noqa: BLE001
+            err.append(repr(e)[:200])
+        time.sleep(0.05)
+    th.join()
+    res, cerr, _ = box["chat"]
+    print(f"TRAFFIC {a.label} mixed conc={c} (chat {c - 1} + moderation 1) moderation n={len(mod)} err={len(err)} "
+          f"e2e_p50={pct([r['e2e'] for r in mod], 50):.3f} e2e_p90={pct([r['e2e'] for r in mod], 90):.3f} "
+          f"ttft_p50={pct([r['ttft'] for r in mod], 50):.3f} decode_tps_p50={pct([r['tps'] for r in mod], 50):.1f}; "
+          f"chat n={len(res)} err={len(cerr)} decode_tps_p50={pct([r['tps'] for r in res], 50):.1f} "
+          f"ttft_p50={pct([r['ttft'] for r in res], 50):.3f}", flush=True)
 
 
 if __name__ == "__main__":
