@@ -26,13 +26,19 @@ df["eng"] = df[ecol].astype(str)
 _op = df["opcode"].astype(str)
 df["kind"] = np.where(_op == "EVENT_SEMAPHORE", "sem",
                       np.where(_op.str.startswith("DMA") | _op.isin(["TENSOR_LOAD", "WRITE", "MOVE"]), "dma", "comp"))
-want = os.environ.get("PQA_FILE", "attention_tkg.py")
-gap = float(os.environ.get("PQA_GAP_US", "5")) * 1000
+want = set(os.environ.get("PQA_FILE", "attention_tkg.py,attention_block_tkg.py,attn_hwdge.py").split(","))
+gap = float(os.environ.get("PQA_GAP_US", "8")) * 1000
+minw = float(os.environ.get("PQA_MIN_US", "10")) * 1000
+print("PQA instruction columns", list(df.columns))
+if "pcore_idx" in df.columns:
+    pc = sorted(df["pcore_idx"].unique())
+    print("PQA pcores", pc, "using", pc[0])
+    df = df[df["pcore_idx"] == pc[0]]
 BIN = 50  # ns
 
 x0 = sorted(df["execution_index"].unique())[0]
 g = df[df["execution_index"] == x0].sort_values("start_ts")
-a = g[g["file"] == want]
+a = g[g["file"].isin(want)]
 st = a["start_ts"].astype(np.int64).to_numpy()
 en = a["end_ts"].astype(np.int64).to_numpy()
 wins, s0, e0 = [], st[0], en[0]
@@ -41,8 +47,9 @@ for s, e in zip(st[1:], en[1:]):
         wins.append((s0, e0)); s0 = s
     e0 = max(e0, e)
 wins.append((s0, e0))
+wins = [w for w in wins if w[1] - w[0] >= minw]
 lens = [(e - s) / 1000 for s, e in wins]
-print(f"PQA {want}: {len(wins)} windows in execution {x0}; length us median {np.median(lens):.1f} "
+print(f"PQA {sorted(want)}: {len(wins)} windows in execution {x0}; length us median {np.median(lens):.1f} "
       f"min {min(lens):.1f} max {max(lens):.1f}; sum {sum(lens) / 1000:.3f} ms")
 
 dma_tabs = [k for k in files if "dma" in k.lower()]
@@ -54,6 +61,8 @@ for k in dma_tabs:
                                                           "dma_engine", "engine")), None)
     scol = next((c for c in t.columns if c.lower() in ("start_ts", "timestamp", "start_timestamp")), None)
     ecol = next((c for c in t.columns if c.lower() in ("end_ts", "end_timestamp")), None)
+    if "pcore_idx" in t.columns and "pcore_idx" in df.columns and len(t):
+        t = t[t["pcore_idx"] == df["pcore_idx"].iloc[0]]
     if qcol and scol and ecol and dq is None and len(t):
         dq = (k, t[[qcol, scol, ecol]].rename(columns={qcol: "q", scol: "s", ecol: "e"}))
 
