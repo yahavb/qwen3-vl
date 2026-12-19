@@ -40,18 +40,27 @@ def make_prompts(tokenizer, n_tokens, count, tag):
     return out
 
 
-def one_request(url, model, messages, max_tokens):
+# --sample T,TOP_P,TOP_K: sampled requests (temperature, top_p, top_k) instead of greedy, each seeded by its prompt
+SAMPLE = None
+
+
+def one_request(url, model, messages, max_tokens, seed=None):
     u = urllib.parse.urlparse(url)
     conn = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
-    body = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0,
-                       "stream": True, "ignore_eos": True, "stream_options": {"include_usage": True}})
+    req = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0,
+           "stream": True, "ignore_eos": True, "stream_options": {"include_usage": True}}
+    if SAMPLE is not None:
+        req.update(temperature=SAMPLE[0], top_p=SAMPLE[1], top_k=int(SAMPLE[2]))
+        if seed is not None:
+            req["seed"] = seed
+    body = json.dumps(req)
     t0 = time.perf_counter()
     conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
     resp = conn.getresponse()
     if resp.status != 200:
         raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:300]!r}")
     first = last = None
-    n_chunks, usage = 0, None
+    n_chunks, usage, text = 0, None, []
     buf = b""
     while True:
         line = resp.readline()
@@ -68,6 +77,8 @@ def one_request(url, model, messages, max_tokens):
             usage = ev["usage"]
         for ch in ev.get("choices") or []:
             d = ch.get("delta") or {}
+            if d.get("content"):
+                text.append(d["content"])
             if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"):
                 now = time.perf_counter()
                 if first is None:
@@ -80,7 +91,7 @@ def one_request(url, model, messages, max_tokens):
     prompt = (usage or {}).get("prompt_tokens")
     ttft = (first - t0) if first else None
     tps = (toks - 1) / (last - first) if first and last and last > first and toks > 1 else None
-    return {"ttft": ttft, "tps": tps, "e2e": t_end - t0, "tokens": toks, "prompt_tokens": prompt}
+    return {"ttft": ttft, "tps": tps, "e2e": t_end - t0, "tokens": toks, "prompt_tokens": prompt, "text": "".join(text)}
 
 
 def run_level(url, model, prompts, max_tokens, conc, rounds, gap_s=0.0):
@@ -132,6 +143,10 @@ def main():
     ap.add_argument("--ttft-max", type=float, default=0.100)
     ap.add_argument("--tps-min", type=float, default=285.0)
     ap.add_argument("--label", default="sglang")
+    ap.add_argument("--sample", default="", help="T,TOP_P,TOP_K for --sample-check's seeded sampled requests")
+    ap.add_argument("--sample-check", type=int, default=0,
+                    help="before the levels: this many seeded sampled chat requests, one at a time, dumped to --dump")
+    ap.add_argument("--dump", default="", help="json file for the --sample-check answers")
     ap.add_argument("--stagger", action="store_true",
                     help="spread the streams' starts evenly over one request's duration (measured at 1 stream before "
                          "the levels), so requests arrive spread out as in steady traffic instead of all at once")
@@ -142,6 +157,26 @@ def main():
     n = sum(a.concurrency) * a.rounds + 4
     chat_prompts = make_prompts(tok, a.chat_in, n, "chat")
     mod_prompts = make_prompts(tok, a.mod_in, n, "mod")
+
+    global SAMPLE
+    if a.sample:
+        SAMPLE = [float(v) for v in a.sample.split(",")]
+    if a.sample_check:
+        if SAMPLE is None:
+            raise SystemExit("--sample-check needs --sample")
+        check_prompts = make_prompts(tok, a.chat_in, a.sample_check, "check")
+        answers = []
+        for i, msgs in enumerate(check_prompts):
+            r = one_request(a.url, a.model, msgs, a.chat_out, seed=1000 + i)
+            answers.append({"seed": 1000 + i, "tokens": r["tokens"], "text": r["text"]})
+        again = one_request(a.url, a.model, check_prompts[0], a.chat_out, seed=1000)["text"]
+        print(f"TRAFFIC {a.label} sample-check n={len(answers)} sample={a.sample} repeat_identical={again == answers[0]['text']} "
+              f"distinct={len(set(x['text'] for x in answers))}", flush=True)
+        if a.dump:
+            with open(a.dump, "w") as f:
+                json.dump(answers, f)
+        # the levels below stay greedy, comparable with earlier runs (the sampled modes' graph is the same either way)
+        SAMPLE = None
 
     # one request of each kind first, outside the measurement
     one_request(a.url, a.model, chat_prompts.pop(), 8)
