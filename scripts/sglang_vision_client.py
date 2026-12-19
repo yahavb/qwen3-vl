@@ -4,12 +4,25 @@
          checks the runs are identical, and with --reference compares the answer with the CPU reference's
          (qwen3_vl_hf_reference.py) word for word: MATCH, or the first differing word.
   compare: a gate's --dump against --reference, offline (the reference runs on the host after the server stops).
+  teacher: the CPU reference's answer (--reference, from qwen3_vl_hf_reference.py --prompt <name>) teacher-forced
+         through the server: at each answer token, does the server's greedy pick equal the reference token, and the
+         reference token's log-probability under the server. Every config is scored on the SAME tokens, so its
+         cross-entropy compares like for like. The plugin refuses prompt (input-token) logprobs, so the answer is
+         forced in segments: /generate on the prompt + the reference's first j tokens, greedy, return_logprob, for the
+         rest of the answer; the server's own decode follows the reference until the first token where it picks
+         another one (a disagreement, its pick's logprob recorded), and the next segment restarts after that token.
+         Requests = disagreements + 1. The device sampler returns no logprob for a token it did not pick, so at a
+         disagreement the reference token's logprob is known only when --top-logprobs (at most the launch's
+         SGLANG_NEURON_MAX_TOP_LOGPROBS) lists it; otherwise -logprob(pick) stands in, a lower bound, and ce_bound
+         counts those tokens. Prints TEACHER <label> prompt=<name> tokens=N agree=a/N ce=x; --dump writes every token.
   bench: --concurrency C streams, each sending --requests requests one after another with the image + prompt,
          ignore_eos for a fixed --max-tokens; per request TTFT and decode tok/s, per sweep the medians and the
          aggregate output tok/s (all output tokens / wall time). --text-only sends the same text without the image.
 
     python scripts/sglang_vision_client.py gate --url http://127.0.0.1:30000 --model Qwen3-VL-30B-A3B --runs 3
     python scripts/sglang_vision_client.py bench --concurrency 1 6 13 --requests 3 --max-tokens 256
+    python scripts/sglang_vision_client.py teacher --reference /cache/reference/text_tool_call_fp32.json \
+        --tokenizer $MODEL_DIR --dump /tmp/teacher_text_tool_call.json
 """
 import argparse
 import concurrent.futures
@@ -20,13 +33,15 @@ import statistics
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gate_prompts  # noqa: E402
 import vision_prompt  # noqa: E402
 
 p = argparse.ArgumentParser()
-p.add_argument("mode", choices=["gate", "gate-batch", "bench", "compare"])
+p.add_argument("mode", choices=["gate", "gate-batch", "bench", "compare", "teacher"])
 p.add_argument("--url", default="http://127.0.0.1:30000")
 p.add_argument("--model", default="Qwen3-VL-30B-A3B")
 p.add_argument("--max-tokens", type=int, default=None)
@@ -39,6 +54,9 @@ p.add_argument("--text-only", action="store_true")
 p.add_argument("--warm", action="store_true", help="bench: repeat the same prompt (prefix-cache hits); default cold")
 p.add_argument("--pad-words", type=int, default=0, help="bench --text-only: words added to match an image prompt")
 p.add_argument("--label", default="sglang")
+p.add_argument("--tokenizer", default="", help="teacher, image prompt: the model dir, to write the answer prefix as text")
+p.add_argument("--top-logprobs", type=int, default=0, help="teacher: top logprobs a token (<= the server's cap)")
+p.add_argument("--no-flush", action="store_true", help="teacher: keep the prefix cache between segments")
 args = p.parse_args()
 
 
@@ -213,4 +231,122 @@ def compare():
     return 1
 
 
-sys.exit({"gate": gate, "gate-batch": gate_batch, "bench": bench, "compare": compare}[args.mode]())
+def _entry(e):
+    """(logprob, token_id) of one SGLang logprob entry: [logprob, id, text-or-None]."""
+    return float(e[0]), int(e[1])
+
+
+def teacher_force(ref_ids, run_segment):
+    """Teacher-force ref_ids through a greedy server in segments. run_segment(j) sends the prompt + ref_ids[:j] and
+    returns the server's continuation as (logprob, token_id, top) per token, top a list of (logprob, token_id) (may be
+    empty). Returns one row per reference position and the number of segments sent."""
+    rows, j, segments = [], 0, 0
+    while j < len(ref_ids):
+        out = run_segment(j)
+        segments += 1
+        if not out:
+            raise RuntimeError(f"the server returned no token for the segment at position {j}")
+        for lp, tid, top in out:
+            pos = len(rows)
+            ref = ref_ids[pos]
+            row = {"index": pos, "ref": ref, "server": tid, "server_logprob": lp, "agree": tid == ref}
+            if tid == ref:
+                row["ref_logprob"] = lp
+            else:
+                row["ref_logprob"] = next((t_lp for t_lp, t_id in top if t_id == ref), None)
+            rows.append(row)
+            if tid != ref or len(rows) == len(ref_ids):
+                break
+        j = len(rows)
+    return rows, segments
+
+
+def teacher_summary(rows):
+    n = len(rows)
+    agree = sum(r["agree"] for r in rows)
+    # unknown reference logprob (a disagreement not in the top list): -logprob(server pick) <= -logprob(reference)
+    nll = [-(r["ref_logprob"] if r["ref_logprob"] is not None else r["server_logprob"]) for r in rows]
+    bound = sum(r["ref_logprob"] is None for r in rows)
+    return {"tokens": n, "agree": agree, "ce": sum(nll) / max(1, n), "ce_bound_tokens": bound}
+
+
+def generate(body):
+    req = urllib.request.Request(f"{args.url}/generate", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as r:
+            out = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"/generate HTTP {e.code}: {e.read()[:500]!r}") from None
+    return out[0] if isinstance(out, list) else out
+
+
+def teacher():
+    ref = json.load(open(args.reference))
+    name = ref.get("prompt") or gate_prompts.image_name()
+    if ref.get("prompt_digest") and ref["prompt_digest"] != gate_prompts.digest(name):
+        print(f"TEACHER {args.label} prompt={name}: FAIL the reference was written for other content "
+              f"(digest {ref['prompt_digest']} vs {gate_prompts.digest(name)}); regenerate it")
+        return 1
+    ref_ids, n_prompt = ref["token_ids"], int(ref["prompt_tokens"])
+    image = bool(ref.get("image", True))
+    tok = None
+    if image:
+        if ref.get("image_sha256") and ref["image_sha256"] != vision_prompt.image_sha256():
+            print(f"TEACHER {args.label} prompt={name}: FAIL reference image {ref['image_sha256'][:12]} is not "
+                  f"{vision_prompt.IMAGE} ({vision_prompt.image_sha256()[:12]})")
+            return 1
+        if not args.tokenizer:
+            print(f"TEACHER {args.label} prompt={name}: FAIL an image prompt needs --tokenizer (the model dir)")
+            return 1
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(args.tokenizer)
+        n_text = len(tok(ref["prompt_text"], add_special_tokens=False)["input_ids"])
+    sampling = {"temperature": 0.0, "skip_special_tokens": False}
+    checks = []
+
+    def run_segment(j):
+        sp = dict(sampling, max_new_tokens=len(ref_ids) - j)
+        body = {"sampling_params": sp, "return_logprob": True, "top_logprobs_num": args.top_logprobs}
+        if image:
+            # the server expands the one <|image_pad|> to the image's grid, as the chat path does
+            prefix = tok.decode(ref_ids[:j], skip_special_tokens=False) if j else ""
+            ids = tok(ref["prompt_text"] + prefix, add_special_tokens=False)["input_ids"]
+            if len(ids) != n_text + j or (j and ids[-j:] != ref_ids[:j]):
+                checks.append(f"position {j}: the answer prefix does not re-tokenize to the reference's tokens")
+            body.update(text=ref["prompt_text"] + prefix, image_data=vision_prompt.image_data_url())
+        else:
+            body["input_ids"] = ref["prompt_ids"] + ref_ids[:j]
+        if not args.no_flush:
+            flush_cache()
+        out = generate(body)
+        meta = out.get("meta_info", {})
+        if meta.get("prompt_tokens") is not None and int(meta["prompt_tokens"]) != n_prompt + j:
+            checks.append(f"position {j}: server prompt_tokens {meta['prompt_tokens']}, expected {n_prompt + j}")
+        lps = meta.get("output_token_logprobs") or []
+        tops = meta.get("output_top_logprobs") or [None] * len(lps)
+        return [(*_entry(e), [_entry(t) for t in (top or [])]) for e, top in zip(lps, tops)]
+
+    t0 = time.time()
+    rows, segments = teacher_force(ref_ids, run_segment)
+    summ = teacher_summary(rows)
+    n, ref_lp = summ["tokens"], ref.get("token_logprobs")
+    ref_ce = f" ref_ce={-sum(ref_lp) / max(1, len(ref_lp)):.4f}" if ref_lp else ""
+    print(f"TEACHER {args.label} prompt={name} tokens={n} agree={summ['agree']}/{n} ce={summ['ce']:.4f} "
+          f"ce_bound={summ['ce_bound_tokens']}{ref_ce} segments={segments} wall_s={time.time() - t0:.1f}")
+    tokname = (lambda i: repr(tok.decode([i]))) if tok else str
+    for r in rows:
+        if not r["agree"]:
+            print(f"TEACHER   token {r['index']}: reference {tokname(r['ref'])}, server {tokname(r['server'])} "
+                  f"(server logprob {r['server_logprob']:.3f}, reference "
+                  f"{'%.3f' % r['ref_logprob'] if r['ref_logprob'] is not None else 'not returned'})")
+    for c in checks:
+        print(f"TEACHER   WARNING {c}")
+    if args.dump:
+        json.dump({"prompt": name, "label": args.label, "reference": args.reference, "reference_dtype": ref.get("dtype"),
+                   **summ, "segments": segments, "checks": checks, "rows": rows}, open(args.dump, "w"), indent=1)
+    return 1 if checks else 0
+
+
+if __name__ == "__main__":
+    sys.exit({"teacher": teacher, "gate": gate, "gate-batch": gate_batch, "bench": bench, "compare": compare}[args.mode]())

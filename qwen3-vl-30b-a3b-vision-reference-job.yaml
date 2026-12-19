@@ -2,6 +2,7 @@
 # For each dtype in REF_DTYPES: greedy answer + per-token margins on the fixed image + prompt (scripts/vision_prompt.py),
 # then the server's gate answer (written to the node cache by the vision job) teacher-forced through the same model:
 # top-1 agreement, cross-entropy, and the logit gap at every token where the server chose another token.
+# GATE_PROMPTS=all: also the fp32 reference of each teacher-gate prompt (scripts/gate_prompts.py), for TEACHER_GATE=1.
 # Runs on the node that holds the weights (node cache /opt/qwen3-vl-30b-a3b); results cached per prompt + dtype.
 #
 #   kubectl delete job qwen3-vl-30b-a3b-vision-reference --ignore-not-found
@@ -37,6 +38,17 @@ spec:
               DUMP=/cache/reference/${GATE_DUMP}
               [ -s "$DUMP" ] && echo "GATE dump: $DUMP" && python3 -c "import json; print('   server:', repr(json.load(open('$DUMP'))[0]['answer']))" || { echo "no gate dump at $DUMP"; DUMP=""; }
               KEY=$( (sha256sum "media/${VISION_IMAGE:-cat_832x480.png}"; [ -n "${VISION_SERVED_SIZE:-}" ] && echo "$VISION_SERVED_SIZE"; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12)
+              # GATE_PROMPTS=all (or names from scripts/gate_prompts.py): the fp32 reference of each prompt for the
+              # teacher-forced gate, /cache/reference/<name>_fp32.json, written once; rewritten when the prompt changed
+              [ "${GATE_PROMPTS:-}" = "all" ] && GATE_PROMPTS=$(python3 scripts/gate_prompts.py)
+              for NAME in ${GATE_PROMPTS:-}; do
+                echo "════════ TEACHER REFERENCE $NAME (float32) ════════"
+                OUT=/cache/reference/${NAME}_fp32.json
+                FRESH=$(python3 -c "import json, sys; sys.path.insert(0, 'scripts'); import gate_prompts; r = json.load(open('$OUT')); print(int(r.get('prompt_digest') == gate_prompts.digest('$NAME') and r.get('max_new_tokens') == $GATE_TOKENS))" 2>/dev/null || echo 0)
+                [ "$FRESH" = "1" ] && echo "REFERENCE cached: $OUT" || \
+                  python3 scripts/qwen3_vl_hf_reference.py --model-dir "$MODEL_DIR" --dtype float32 --prompt "$NAME" \
+                    --max-new-tokens "$GATE_TOKENS" --out "$OUT" || echo "REFERENCE FAILED ($NAME)"
+              done
               for DT in $REF_DTYPES; do
                 echo "════════ CPU REFERENCE $DT ════════"
                 OUT=/cache/reference/vision_${DT}_${GATE_TOKENS}_${KEY}_$(basename "${DUMP:-none}" .json).json
@@ -66,6 +78,9 @@ spec:
             - {name: VISION_IMAGE, value: ""}
             - {name: VISION_SERVED_SIZE, value: ""}
             - {name: REF_DTYPES, value: "bfloat16 float32"}
+            # the teacher-forced gate's references: "all" for every scripts/gate_prompts.py prompt, or names; "" none.
+            # Only these: GATE_PROMPTS=all REF_DTYPES=""
+            - {name: GATE_PROMPTS, value: ""}
             - name: HF_TOKEN
               valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
       volumes:
