@@ -37,6 +37,8 @@ REPORT_SCHEMA = {
 TOOLS = [{"type": "function", "function": {
     "name": "submit_report", "description": "Submit the structured review of the report.",
     "parameters": REPORT_SCHEMA}}]
+# strict: SGLang's structural tag then holds the arguments to the schema (without it, only the call's format)
+STRICT_TOOLS = [{"type": "function", "function": dict(TOOLS[0]["function"], strict=True)}]
 ASK = ("\n\nCall submit_report. Write a detailed summary of several paragraphs, list every risk you can find, score the "
        "report from 1 to 10, and say whether it should be escalated.")
 
@@ -49,8 +51,8 @@ def _messages(prompts, i):
 
 def _body(model, messages, kind, max_tokens, stream, sampling):
     body = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": stream, **sampling}
-    if kind == "tool":
-        body["tools"] = TOOLS
+    if kind in ("tool", "strict"):
+        body["tools"] = TOOLS if kind == "tool" else STRICT_TOOLS
         body["tool_choice"] = {"type": "function", "function": {"name": "submit_report"}}
     elif kind == "json":
         body["response_format"] = {"type": "json_schema",
@@ -101,7 +103,7 @@ def check(a, prompts, sampling):
         ok = False
     print(f"CHECK enum: {'ok' if ok else 'VIOLATED'} {text!r:.200}")
     out.append({"kind": "enum", "verdict": "ok" if ok else "violated", "text": text})
-    for kind in ("tool", "json"):
+    for kind in ("tool", "strict", "json"):
         for i in range(a.check_requests):
             resp = _post(a.url, _body(a.model, _messages(prompts, i), kind, a.check_tokens, False, sampling))
             raw = resp.read()
@@ -111,7 +113,7 @@ def check(a, prompts, sampling):
                 continue
             r = json.loads(raw)
             msg = r["choices"][0]["message"]
-            if kind == "tool":
+            if kind in ("tool", "strict"):
                 calls = msg.get("tool_calls") or []
                 text = calls[0]["function"]["arguments"] if calls else ""
                 name = calls[0]["function"]["name"] if calls else None
