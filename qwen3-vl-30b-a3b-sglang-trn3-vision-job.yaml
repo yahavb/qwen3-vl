@@ -4,6 +4,7 @@
 # SGLang's M-RoPE positions, and a decode that rotates by the M-RoPE-shifted position.
 # Flow: matmul health check -> clone this repo + the plugin branch -> install -> weights (node cache)
 # -> sglang.launch_server (no --language-model-only) -> image gate (greedy, 3 runs; answer saved to the node cache)
+# -> with TEACHER_GATE=1, the CPU fp32 references teacher-forced through the server (one per gate_prompts.py prompt)
 # -> bench C=1/6/13 (cold: unique prompt and image per request) and C=1 text-only at the same token count -> stop.
 # The CPU reference and the gate's scoring run in qwen3-vl-30b-a3b-vision-reference-job.yaml (no Neuron devices).
 #
@@ -127,6 +128,21 @@ spec:
               mkdir -p /cache/reference && cp /tmp/gate_sglang.json "/cache/reference/gate_${PLUGIN_SHA}${GATE_TAG:-}.json" && \
                 cp /tmp/gate_sglang.json "/cache/reference/gate_latest${GATE_TAG:-}.json" && echo "GATE dump: /cache/reference/gate_${PLUGIN_SHA}${GATE_TAG:-}.json"
               grep -E "vision tower: [0-9.]+ ms" /tmp/sglang_server.log | tail -5 || true
+              # TEACHER_GATE=1: each gate prompt's CPU fp32 reference answer (/cache/reference/<name>_fp32.json, written once
+              # by the reference job with GATE_PROMPTS=all) teacher-forced through this server: top-1 agreement and the
+              # cross-entropy of the reference's tokens, the same tokens for every config. Prompts without a reference skip
+              if [ "${TEACHER_GATE:-0}" = "1" ]; then
+                t_mark "client: teacher-forced gate"
+                echo "════════ TEACHER GATE ════════"
+                for NAME in $(python3 scripts/gate_prompts.py); do
+                  TREF=/cache/reference/${NAME}_fp32.json
+                  [ -s "$TREF" ] || { echo "TEACHER sglang prompt=$NAME: no reference at $TREF, skipped"; continue; }
+                  python3 scripts/sglang_vision_client.py teacher --url http://127.0.0.1:30000 --reference "$TREF" \
+                    --tokenizer "$MODEL_DIR" --dump "/tmp/teacher_${NAME}.json" ${TEACHER_ARGS:-} || echo "TEACHER CLIENT FAILED ($NAME)"
+                  [ -s "/tmp/teacher_${NAME}.json" ] && cp "/tmp/teacher_${NAME}.json" \
+                    "/cache/reference/teacher_${NAME}_${PLUGIN_SHA}${GATE_TAG:-}.json" || true
+                done
+              fi
               # GATE_BATCH=<n>: the gate prompt as n identical concurrent greedy requests, each against the 1-stream answer
               if [ -n "${GATE_BATCH:-}" ]; then
                 python3 scripts/sglang_vision_client.py gate-batch --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
@@ -332,6 +348,10 @@ spec:
             - {name: GATE_TOKENS, value: "128"}
             - {name: BENCH_C, value: "1 6 13"}
             - {name: GATE_BATCH, value: ""}
+            # 1: the teacher-forced gate after the image gate (scripts/sglang_vision_client.py teacher); TEACHER_ARGS: extra
+            # options (e.g. --top-logprobs k, k <= SGLANG_NEURON_MAX_TOP_LOGPROBS, for exact CE at disagreements)
+            - {name: TEACHER_GATE, value: "0"}
+            - {name: TEACHER_ARGS, value: ""}
             - {name: BENCH_REQUESTS, value: "8"}
             - {name: BENCH_TOKENS, value: "256"}
             # the CPU reference runs in its own CPU-only job (no Neuron devices held); 1 runs it here after the server
