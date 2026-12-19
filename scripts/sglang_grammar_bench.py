@@ -1,0 +1,213 @@
+"""Constrained-decoding check and benchmark for an OpenAI-compatible server (SGLang): forced tool calls and json_schema
+responses, as the customer's production requests (every request a forced tool call, some json_schema).
+
+check: greedy forced tool calls and json_schema requests, non-streaming; each output must parse and match its schema.
+       --dump writes the outputs (and token counts) so two servers' answers can be compared token for token.
+bench: closed-loop streaming forced tool calls at each --concurrency level; per request TTFT (send -> first delta),
+       decode tok/s ((completion tokens - 1) / (last - first delta)); medians and p90 per level.
+
+Example:
+  python3 sglang_grammar_bench.py check --url http://127.0.0.1:30000 --model M --tokenizer /path --dump out.json
+  python3 sglang_grammar_bench.py bench --url http://127.0.0.1:30000 --model M --tokenizer /path --concurrency 1 6 13
+"""
+import argparse
+import http.client
+import json
+import os
+import statistics
+import sys
+import threading
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sglang_traffic_bench import make_prompts  # noqa: E402
+
+REPORT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "risks": {"type": "array", "items": {"type": "string"}},
+        "score": {"type": "integer"},
+        "escalate": {"type": "boolean"},
+    },
+    "required": ["title", "summary", "risks", "score", "escalate"],
+}
+TOOLS = [{"type": "function", "function": {
+    "name": "submit_report", "description": "Submit the structured review of the report.",
+    "parameters": REPORT_SCHEMA}}]
+ASK = ("\n\nCall submit_report. Write a detailed summary of several paragraphs, list every risk you can find, score the "
+       "report from 1 to 10, and say whether it should be escalated.")
+
+
+def _messages(prompts, i):
+    msgs = [dict(m) for m in prompts[i % len(prompts)]]
+    msgs[-1]["content"] += ASK
+    return msgs
+
+
+def _body(model, messages, kind, max_tokens, stream, sampling):
+    body = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": stream, **sampling}
+    if kind == "tool":
+        body["tools"] = TOOLS
+        body["tool_choice"] = {"type": "function", "function": {"name": "submit_report"}}
+    elif kind == "json":
+        body["response_format"] = {"type": "json_schema",
+                                   "json_schema": {"name": "report", "schema": REPORT_SCHEMA}}
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    return body
+
+
+def _post(url, body):
+    u = urllib.parse.urlparse(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=900)
+    conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+    return conn.getresponse()
+
+
+def _valid(args):
+    try:
+        obj = json.loads(args)
+    except Exception as error:  # noqa: BLE001
+        return f"not JSON: {error}"
+    missing = [k for k in REPORT_SCHEMA["required"] if k not in obj]
+    if missing:
+        return f"missing {missing}"
+    if not isinstance(obj["score"], int) or not isinstance(obj["escalate"], bool) or not isinstance(obj["risks"], list):
+        return "wrong types"
+    return "ok"
+
+
+def check(a, prompts, sampling):
+    out = []
+    for kind in ("tool", "json"):
+        for i in range(a.check_requests):
+            resp = _post(a.url, _body(a.model, _messages(prompts, i), kind, a.check_tokens, False, sampling))
+            raw = resp.read()
+            if resp.status != 200:
+                print(f"CHECK {kind} {i}: HTTP {resp.status} {raw[:300]!r}")
+                out.append({"kind": kind, "i": i, "error": raw[:500].decode(errors="replace")})
+                continue
+            r = json.loads(raw)
+            msg = r["choices"][0]["message"]
+            if kind == "tool":
+                calls = msg.get("tool_calls") or []
+                text = calls[0]["function"]["arguments"] if calls else ""
+                name = calls[0]["function"]["name"] if calls else None
+            else:
+                text, name = msg.get("content") or "", None
+            verdict = _valid(text) if (kind == "json" or name == "submit_report") else f"no tool call ({msg!r:.200})"
+            n = r["usage"]["completion_tokens"]
+            print(f"CHECK {kind} {i}: {verdict}, {n} tokens, finish={r['choices'][0]['finish_reason']}, "
+                  f"head={text[:80]!r}")
+            out.append({"kind": kind, "i": i, "verdict": verdict, "tokens": n, "text": text})
+    good = sum(1 for o in out if o.get("verdict") == "ok")
+    print(f"CHECK summary: {good}/{len(out)} valid")
+    if a.dump:
+        with open(a.dump, "w") as f:
+            json.dump(out, f, indent=1)
+
+
+def _stream_one(a, messages, sampling):
+    t0 = time.perf_counter()
+    resp = _post(a.url, _body(a.model, messages, "tool", a.bench_tokens, True, sampling))
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:300]!r}")
+    first = last = None
+    usage = None
+    while True:
+        line = resp.readline()
+        if not line:
+            break
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            break
+        chunk = json.loads(data)
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for ch in chunk.get("choices") or []:
+            d = ch.get("delta") or {}
+            if d.get("content") or d.get("tool_calls"):
+                now = time.perf_counter()
+                first = first or now
+                last = now
+    n = (usage or {}).get("completion_tokens", 0)
+    ttft = (first - t0) if first else float("nan")
+    tps = (n - 1) / (last - first) if first and last and last > first and n > 1 else float("nan")
+    return ttft, tps, n, time.perf_counter() - t0
+
+
+def bench(a, prompts, sampling):
+    for c in a.concurrency:
+        results, lock, errors = [], threading.Lock(), []
+        counter = [0]
+
+        def stream(k):
+            if a.stagger:
+                time.sleep(k * 0.35)
+            for _ in range(a.rounds):
+                with lock:
+                    i = counter[0]
+                    counter[0] += 1
+                try:
+                    r = _stream_one(a, _messages(prompts, 1000 + i), sampling)
+                except Exception as error:  # noqa: BLE001
+                    with lock:
+                        errors.append(repr(error)[:200])
+                    continue
+                with lock:
+                    results.append(r)
+
+        threads = [threading.Thread(target=stream, args=(k,)) for k in range(c)]
+        t0 = time.perf_counter()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall = time.perf_counter() - t0
+        ttft = sorted(r[0] for r in results)
+        tps = sorted(r[1] for r in results)
+        toks = [r[2] for r in results]
+        if not results:
+            print(f"BENCH tool C={c}: no results, errors={errors[:3]}")
+            continue
+        p90 = lambda v: v[min(len(v) - 1, int(0.9 * len(v)))]  # noqa: E731
+        print(f"BENCH tool C={c}: n={len(results)} errors={len(errors)} ttft_p50_ms={1000 * statistics.median(ttft):.1f} "
+              f"ttft_p90_ms={1000 * p90(ttft):.1f} tps_p50={statistics.median(tps):.1f} tps_p10={tps[len(tps) // 10]:.1f} "
+              f"tokens_p50={statistics.median(toks):.0f} agg_tps={sum(toks) / wall:.1f}")
+        if errors:
+            print(f"BENCH errors: {errors[:3]}")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("mode", choices=["check", "bench"])
+    p.add_argument("--url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--tokenizer", required=True)
+    p.add_argument("--chat-in", type=int, default=1200)
+    p.add_argument("--check-requests", type=int, default=4)
+    p.add_argument("--check-tokens", type=int, default=400)
+    p.add_argument("--bench-tokens", type=int, default=400)
+    p.add_argument("--concurrency", type=int, nargs="+", default=[1, 6, 13])
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--stagger", action="store_true")
+    p.add_argument("--sampling", default="greedy", choices=["greedy", "topk_topp"])
+    p.add_argument("--dump")
+    a = p.parse_args()
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(a.tokenizer)
+    prompts = make_prompts(tok, a.chat_in, 64, "g")
+    sampling = ({"temperature": 0} if a.sampling == "greedy"
+                else {"temperature": 0.7, "top_p": 0.8, "top_k": 20})
+    (check if a.mode == "check" else bench)(a, prompts, sampling)
+
+
+if __name__ == "__main__":
+    main()
