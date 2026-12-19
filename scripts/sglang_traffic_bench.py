@@ -129,6 +129,49 @@ def pct(xs, p):
     return xs[min(len(xs) - 1, int(round(p / 100 * (len(xs) - 1))))]
 
 
+def nucleus_check(a, tok):
+    """The nucleus size (tokens until the tempered top_p mass is reached) at each generated position, from the
+    server's top logprobs (normalized over those top tokens: an estimate that is exact when the tail is negligible)."""
+    import math
+    temp, top_p = (SAMPLE[0], SAMPLE[1]) if SAMPLE else (0.7, 0.8)
+    prompts = make_prompts(tok, a.chat_in, a.nucleus, "nucleus")
+    u = urllib.parse.urlparse(a.url)
+    sizes, tails = [], []
+    for msgs in prompts:
+        ids = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+        if hasattr(ids, "input_ids"):
+            ids = ids["input_ids"]
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
+        conn.request("POST", "/generate", json.dumps({
+            "input_ids": list(ids), "return_logprob": True, "top_logprobs_num": a.nucleus_top,
+            "sampling_params": {"max_new_tokens": a.chat_out, "temperature": 0, "ignore_eos": True}}),
+            {"Content-Type": "application/json"})
+        r = json.loads(conn.getresponse().read())
+        conn.close()
+        for pos in r["meta_info"]["output_top_logprobs"]:
+            lps = sorted((x[0] for x in pos if x[0] is not None), reverse=True)
+            tails.append(math.exp(lps[-1]) if lps else 0.0)
+            w = [math.exp((lp - lps[0]) / temp) for lp in lps]
+            tot = sum(w)
+            acc, n = 0.0, 0
+            for x in w:
+                n += 1
+                # SGLang's top_p keeps the token whose exclusive cumulative mass is <= top_p
+                if acc > top_p * tot:
+                    n -= 1
+                    break
+                acc += x
+            sizes.append(n)
+    def frac(k):
+        return sum(1 for x in sizes if x > k) / max(1, len(sizes))
+    srt = sorted(sizes)
+    print(f"TRAFFIC {a.label} nucleus T={temp} top_p={top_p} positions={len(sizes)} top={a.nucleus_top} "
+          f"median={srt[len(srt) // 2] if srt else 0} p99={srt[int(0.99 * (len(srt) - 1))] if srt else 0} "
+          f"max={max(sizes) if sizes else 0} over20={frac(20):.4f} over32={frac(32):.4f} over64={frac(64):.4f} "
+          f"at_cap={sum(1 for x in sizes if x >= a.nucleus_top) / max(1, len(sizes)):.4f} "
+          f"max_last_top_prob={max(tails) if tails else 0:.2e}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
@@ -147,6 +190,10 @@ def main():
     ap.add_argument("--sample-check", type=int, default=0,
                     help="before the levels: this many seeded sampled chat requests, one at a time, dumped to --dump")
     ap.add_argument("--dump", default="", help="json file for the --sample-check answers")
+    ap.add_argument("--nucleus", type=int, default=0,
+                    help="before the levels: this many greedy requests on /generate with --nucleus-top top logprobs a "
+                         "token; prints how often the top_p nucleus at --sample's temperature exceeds 20 / 32 / 64 tokens")
+    ap.add_argument("--nucleus-top", type=int, default=256)
     ap.add_argument("--stagger", action="store_true",
                     help="spread the streams' starts evenly over one request's duration (measured at 1 stream before "
                          "the levels), so requests arrive spread out as in steady traffic instead of all at once")
@@ -181,6 +228,9 @@ def main():
                 json.dump(answers, f)
         # the levels below stay greedy, comparable with earlier runs (the sampled modes' graph is the same either way)
         SAMPLE = None
+
+    if a.nucleus:
+        nucleus_check(a, tok)
 
     # one request of each kind first, outside the measurement
     one_request(a.url, a.model, chat_prompts.pop(), 8)
