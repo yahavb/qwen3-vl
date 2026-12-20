@@ -45,7 +45,9 @@ N = int(os.environ.get("ARB_N", "96"))
 # ARB_KINDS: the reduction under test (default the bf16 all-reduce, "xla"); the narrow ones (fp8 payloads) are
 # xla | ar_e4m3 | ar_e5m2 (all-reduce cast to fp8 and back) | ag_e4m3 (all-gather of fp8 partials with a bf16 scale
 # per row packed in the payload, local fp32 sum) | ag2_e4m3 (the same with the scales in a second all-gather) |
-# rsag_bf16 (reduce-scatter + all-gather, bf16) | rsag_e4m3 (reduce-scatter bf16 + all-gather fp8 with packed scales)
+# rsag_bf16 (reduce-scatter + all-gather, bf16) | rsag_e4m3 (reduce-scatter bf16 + all-gather fp8 with packed scales;
+# the packed uint8 bitcast fails to compile or miscompiles on sdk 2.33) | rsag2_e4m3 (scales in a second all-gather) |
+# rs_bf16, ag_f8only (each half alone, timing only)
 KINDS = tuple(os.environ.get("ARB_KINDS", "xla").split(","))
 F8 = {"e4m3": (torch.float8_e4m3fn, 448.0), "e5m2": (torch.float8_e5m2, 57344.0)}
 PROFILE_RANKS = os.environ.get("ARB_PROFILE_RANKS")
@@ -93,6 +95,17 @@ def reduce(kind, t):
         else:
             parts = _gather0(q).float() * _gather0(scale).float()
         return parts.reshape(world, R, C).sum(0).to(torch.bfloat16)
+    if kind == "rs_bf16":  # the reduce-scatter half alone (timing only: each rank's slice tiled back to [R, C])
+        mine = funcol.reduce_scatter_tensor(t.t().contiguous(), "sum", 0, group.device_group).t()
+        return mine.repeat(1, world)
+    if kind == "rsag2_e4m3":  # reduce-scatter bf16 + all-gather fp8, the row scales in a second all-gather
+        mine = funcol.reduce_scatter_tensor(t.t().contiguous(), "sum", 0, group.device_group).t()
+        q, scale = _quant(mine, "e4m3")
+        g = _gather0(q).float() * _gather0(scale).float()
+        return g.reshape(world, R, C // world).permute(1, 0, 2).reshape(R, C).to(torch.bfloat16)
+    if kind == "ag_f8only":  # timing only: the fp8 all-gather of the [R, C/world] slices, no quantize
+        return _gather0(t[:, : C // world].to(F8["e4m3"][0])).float().reshape(world, R, C // world).permute(
+            1, 0, 2).reshape(R, C).to(torch.bfloat16)
     if kind.startswith("rsag_"):
         src = t.t().contiguous()  # [C, R]: rank i keeps columns i*C/world ..
         mine = funcol.reduce_scatter_tensor(src, "sum", 0, group.device_group).t()  # [R, C/world]
