@@ -49,8 +49,10 @@ def _messages(prompts, i):
     return msgs
 
 
-def _body(model, messages, kind, max_tokens, stream, sampling):
+def _body(model, messages, kind, max_tokens, stream, sampling, rid=None):
     body = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": stream, **sampling}
+    if rid:
+        body["rid"] = rid
     if kind in ("tool", "strict"):
         body["tools"] = TOOLS if kind == "tool" else STRICT_TOOLS
         body["tool_choice"] = {"type": "function", "function": {"name": "submit_report"}}
@@ -58,7 +60,7 @@ def _body(model, messages, kind, max_tokens, stream, sampling):
         body["response_format"] = {"type": "json_schema",
                                    "json_schema": {"name": "report", "schema": REPORT_SCHEMA}}
     if stream:
-        body["stream_options"] = {"include_usage": True}
+        body["stream_options"] = {"include_usage": True, "continuous_usage_stats": True}
     return body
 
 
@@ -131,13 +133,30 @@ def check(a, prompts, sampling):
             json.dump(out, f, indent=1)
 
 
-def _stream_one(a, messages, sampling):
-    t0 = time.perf_counter()
-    resp = _post(a.url, _body(a.model, messages, "tool", a.bench_tokens, True, sampling))
+def _chunk_kind(chunk):
+    choices = chunk.get("choices") or []
+    if not choices:
+        return "usage" if chunk.get("usage") else "other"
+    d = choices[0].get("delta") or {}
+    if d.get("tool_calls"):
+        return "name" if any((c.get("function") or {}).get("name") for c in d["tool_calls"]) else "args"
+    if d.get("content"):
+        return "content"
+    if d.get("role"):
+        return "role"
+    return "finish" if choices[0].get("finish_reason") else "other"
+
+
+def _stream(url, body, rows=None):
+    """One streamed request: (events, answer). events: (kind, wall ns, completion tokens so far) per chunk, after
+    ("send", ns) and ("headers", ns); answer: the streamed tool call (name and arguments) or content."""
+    rid = body.get("rid", "")
+    ev = [("send", time.time_ns(), 0)]
+    resp = _post(url, body)
+    ev.append(("headers", time.time_ns(), 0))
     if resp.status != 200:
         raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:300]!r}")
-    first = last = None
-    usage = None
+    name, args, content, n = None, "", "", 0
     while True:
         line = resp.readline()
         if not line:
@@ -148,19 +167,39 @@ def _stream_one(a, messages, sampling):
         data = line[5:].strip()
         if data == b"[DONE]":
             break
+        now = time.time_ns()
         chunk = json.loads(data)
         if chunk.get("usage"):
-            usage = chunk["usage"]
+            n = chunk["usage"].get("completion_tokens", n)
+        ev.append((_chunk_kind(chunk), now, n))
         for ch in chunk.get("choices") or []:
             d = ch.get("delta") or {}
-            if d.get("content") or d.get("tool_calls"):
-                now = time.perf_counter()
-                first = first or now
-                last = now
-    n = (usage or {}).get("completion_tokens", 0)
-    ttft = (first - t0) if first else float("nan")
-    tps = (n - 1) / (last - first) if first and last and last > first and n > 1 else float("nan")
-    return ttft, tps, n, time.perf_counter() - t0
+            content += d.get("content") or ""
+            for call in d.get("tool_calls") or []:
+                f = call.get("function") or {}
+                name = f.get("name") or name
+                args += f.get("arguments") or ""
+    ev.append(("done", time.time_ns(), n))
+    if rows is not None:
+        rows.extend(f"{rid}\tc_{k}\t{t}\t{c}" for k, t, c in ev)
+    return ev, {"name": name, "arguments": args, "content": content, "tokens": n}
+
+
+def _first(ev, kinds):
+    return next((t for k, t, _ in ev if k in kinds), None)
+
+
+def _stream_one(a, messages, sampling, rid=None):
+    ev, ans = _stream(a.url, _body(a.model, messages, "tool", a.bench_tokens, True, sampling, rid=rid))
+    t0 = ev[0][1]
+    first = _first(ev, ("name", "args", "content"))
+    args = _first(ev, ("args",))
+    last = max((t for k, t, _ in ev if k in ("name", "args", "content")), default=None)
+    n = ans["tokens"]
+    ttft = (first - t0) / 1e9 if first else float("nan")
+    ttfa = (args - t0) / 1e9 if args else float("nan")
+    tps = (n - 1) / ((last - first) / 1e9) if first and last and last > first and n > 1 else float("nan")
+    return ttft, tps, n, ttfa
 
 
 def bench(a, prompts, sampling):
@@ -176,7 +215,8 @@ def bench(a, prompts, sampling):
                     i = counter[0]
                     counter[0] += 1
                 try:
-                    r = _stream_one(a, _messages(prompts, 1000 + i), sampling)
+                    rid = f"{a.rid_prefix}b{c}-{i}-{time.time_ns()}" if a.rid_prefix else None
+                    r = _stream_one(a, _messages(prompts, 1000 + i), sampling, rid=rid)
                 except Exception as error:  # noqa: BLE001
                     with lock:
                         errors.append(repr(error)[:200])
@@ -198,16 +238,66 @@ def bench(a, prompts, sampling):
             print(f"BENCH tool C={c}: no results, errors={errors[:3]}")
             continue
         p90 = lambda v: v[min(len(v) - 1, int(0.9 * len(v)))]  # noqa: E731
-        print(f"BENCH tool C={c}: n={len(results)} errors={len(errors)} ttft_p50_ms={1000 * statistics.median(ttft):.1f} "
-              f"ttft_p90_ms={1000 * p90(ttft):.1f} tps_p50={statistics.median(tps):.1f} tps_p10={tps[len(tps) // 10]:.1f} "
+        ttfa = sorted(r[3] for r in results)
+        label = f" [{a.rid_prefix or 'default'}]" if a.rid_prefix else ""
+        print(f"BENCH tool{label} C={c}: n={len(results)} errors={len(errors)} ttft_p50_ms={1000 * statistics.median(ttft):.1f} "
+              f"ttft_p90_ms={1000 * p90(ttft):.1f} first_args_p50_ms={1000 * statistics.median(ttfa):.1f} "
+              f"tps_p50={statistics.median(tps):.1f} tps_p10={tps[len(tps) // 10]:.1f} "
               f"tokens_p50={statistics.median(toks):.0f} agg_tps={sum(toks) / wall:.1f}")
         if errors:
             print(f"BENCH errors: {errors[:3]}")
 
 
+def trace(a, prompts, sampling):
+    """1 stream, one request at a time: a forced tool call, the same with rid noearly- (the parser's own timing), and
+    plain chat on the same prompt; the client's rows go to --trace-out for scripts/tft_trace_summary.py."""
+    rows = []
+    for i in range(a.trace_requests):
+        msgs = _messages(prompts, 2000 + i)
+        for tag, kind in (("tool", "tool"), ("noearly", "tool"), ("chat", "chat")):
+            rid = (f"noearly-tft-tool-{i}" if tag == "noearly" else f"tft-{tag}-{i}") + f"-{time.time_ns()}"
+            body = _body(a.model, msgs, kind, a.trace_tokens, True, sampling, rid=rid)
+            ev, _ = _stream(a.url, body, rows)
+            t0 = ev[0][1]
+            ms = lambda kinds: (lambda t: f"{(t - t0) / 1e6:.1f}" if t else "-")(_first(ev, kinds))  # noqa: E731
+            print(f"TRACE {tag} {i}: role {ms(('role',))} ms, first delta {ms(('name', 'args', 'content'))} ms, "
+                  f"first args {ms(('args',))} ms")
+            time.sleep(0.3)
+    with open(a.trace_out, "w") as f:
+        f.write("\n".join(rows) + "\n")
+    print(f"TRACE client rows: {a.trace_out} ({len(rows)})")
+
+
+def gate(a, prompts, sampling):
+    """The streamed tool call (name and arguments) with the early name equals the parser's own (rid noearly-) on the
+    same requests, greedy and seeded topk_topp, and the greedy one equals the non-streamed answer."""
+    bad = 0
+    for i in range(a.check_requests):
+        msgs = _messages(prompts, 3000 + i)
+        for label, samp in (("greedy", {"temperature": 0}),
+                            ("topk_topp", {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "seed": 1234 + i})):
+            got = {}
+            for side in ("early", "noearly"):
+                rid = f"{'noearly-' if side == 'noearly' else ''}gate-{label}-{i}-{time.time_ns()}"
+                _, ans = _stream(a.url, _body(a.model, msgs, "strict", a.check_tokens, True, samp, rid=rid))
+                got[side] = (ans["name"], ans["arguments"])
+            same = got["early"] == got["noearly"]
+            line = f"GATE tool-stream {label} {i}: {'same' if same else 'DIFFER'} ({len(got['early'][1])} chars"
+            if label == "greedy":
+                resp = _post(a.url, _body(a.model, msgs, "strict", a.check_tokens, False, samp))
+                msg = json.loads(resp.read())["choices"][0]["message"]
+                calls = msg.get("tool_calls") or [{}]
+                ns = (calls[0].get("function", {}).get("name"), calls[0].get("function", {}).get("arguments"))
+                line += f"; non-streamed {'same' if ns == got['early'] else 'DIFFER'}"
+                same = same and ns == got["early"]
+            bad += 0 if same else 1
+            print(line + ")")
+    print(f"GATE tool-stream: {'PASS' if not bad else f'FAIL ({bad})'}")
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["check", "bench"])
+    p.add_argument("mode", choices=["check", "bench", "trace", "gate"])
     p.add_argument("--url", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--tokenizer", required=True)
@@ -220,6 +310,10 @@ def main():
     p.add_argument("--stagger", action="store_true")
     p.add_argument("--sampling", default="greedy", choices=["greedy", "topk_topp"])
     p.add_argument("--dump")
+    p.add_argument("--rid-prefix", default="", help="bench: rid prefix (noearly- keeps the parser's name timing)")
+    p.add_argument("--trace-requests", type=int, default=5)
+    p.add_argument("--trace-tokens", type=int, default=64)
+    p.add_argument("--trace-out", default="/tmp/tft_trace/client.tsv")
     a = p.parse_args()
     from transformers import AutoTokenizer
 
@@ -227,7 +321,7 @@ def main():
     prompts = make_prompts(tok, a.chat_in, 64, "g")
     sampling = ({"temperature": 0} if a.sampling == "greedy"
                 else {"temperature": 0.7, "top_p": 0.8, "top_k": 20})
-    (check if a.mode == "check" else bench)(a, prompts, sampling)
+    {"check": check, "bench": bench, "trace": trace, "gate": gate}[a.mode](a, prompts, sampling)
 
 
 if __name__ == "__main__":
