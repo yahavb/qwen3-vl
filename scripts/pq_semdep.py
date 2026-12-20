@@ -17,7 +17,7 @@ d = sys.argv[1]
 files = {f.split("/")[-1].replace(".parquet", ""): f for f in glob.glob(f"{d}/**/*.parquet", recursive=True)}
 df = pq.read_table(files["Instruction"]).to_pandas()
 print("PQD instruction columns", list(df.columns))
-x0 = sorted(df["execution_index"].unique())[0]
+x0 = int(os.environ.get("PQD_EXEC", sorted(df["execution_index"].unique())[0]))  # PQD_EXEC: which execution
 df = df[df["execution_index"] == x0]
 pc = None
 if "pcore_idx" in df.columns:
