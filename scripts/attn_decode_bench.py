@@ -134,13 +134,13 @@ for B in TOKENS:
             d = (out.float() - ref).abs()
             print(f"ATTNDEC B={B} vs torch: max abs {float(d.max()):.3e} (max |ref| {float(ref.abs().max()):.3e})",
                   flush=True)
-            if os.environ.get("ATTNDEC_PROFILE_DIR"):
-                from sglang_neuron.model_executor.profiling import device_profile
+        if os.environ.get("ATTNDEC_PROFILE_DIR") and n == int(os.environ.get("ATTNDEC_PROFILE_LAYERS", "1")):
+            from sglang_neuron.model_executor.profiling import device_profile
 
-                with device_profile(os.path.join(os.environ["ATTNDEC_PROFILE_DIR"], f"B{B}")):
-                    for _ in range(3):
-                        o = fn(*args)
-                    o.cpu()
+            with device_profile(os.path.join(os.environ["ATTNDEC_PROFILE_DIR"], f"B{B}_L{n}")):
+                for _ in range(3):
+                    o = fn(*args)
+                o.cpu()
         times = []
         for _ in range(WINDOWS):
             t = time.perf_counter()

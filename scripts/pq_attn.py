@@ -67,7 +67,7 @@ for k in dma_tabs:
         dq = (k, t[[qcol, scol, ecol]].rename(columns={qcol: "q", scol: "s", ecol: "e"}))
 
 order = np.argsort(lens)
-pick = [wins[i] for i in order[len(order) // 4: 3 * len(order) // 4]]  # middle half of the layers
+pick = [wins[i] for i in order[len(order) // 4: 3 * len(order) // 4]] if len(order) >= 4 else wins
 acc = {}
 def add(key, v):
     acc.setdefault(key, []).append(v)
