@@ -77,11 +77,22 @@ def make(n, B, torch_path=False):
         # what starting a layer's input-independent work (KV gathers, weight loads) under the previous layer can save
         indep = os.environ.get("ATTNDEC_INDEP", "0") == "1"
         acc = None
+        # ATTNDEC_RESID=1 (QWEN3_VL_MOE_ATTN_RESID): from the second layer on, the kernel takes the previous layer's
+        # input and output and does the residual add itself (the graph add's bf16 round); the same chain
+        fused = os.environ.get("ATTNDEC_RESID", "0") == "1"
+        prev = None
         for i in range(n):
             gamma, w_qkv, qn, kn, wo, kc, vc = ws[NW * i:NW * (i + 1)]
             kw = dict(w_qkv=w_qkv, bias_qkv=None, q_norm=qn, k_norm=kn, norm_eps=EPS, cos=cos, sin=sin, k_cache=kc,
                       v_cache=vc, inputs=inputs, softmax_scale=D ** -0.5, w_out=wo, rms_gamma=gamma, rms_eps=EPS)
+            if fused and prev is not None:
+                out, h = attention_decode_paged(h.unsqueeze(1), resid=prev, **kw)
+                prev = out
+                continue
             out = attention_decode_paged((x if indep else h).unsqueeze(1), **kw)
+            if fused:
+                prev = out
+                continue
             if indep:
                 acc = out.float() if acc is None else acc + out.float()
             else:
@@ -137,6 +148,9 @@ for B in TOKENS:
             traceback.print_exc(limit=-12)
             raise SystemExit(1)
         built = time.time() - t0
+        import hashlib
+        print(f"ATTNDEC sha256 B={B} layers={n} "
+              f"{hashlib.sha256(out.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16]}", flush=True)
         if n == 1:
             saved[f"B{B}"] = out.float()
             d = (out.float() - ref).abs()
