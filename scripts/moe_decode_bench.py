@@ -25,10 +25,13 @@ for k in ("FUSED_GATE_UP", "DOWN_NOSWAP", "BATCHED_EXPERTS", "DOWN_LOAD_SCALAR",
 import torch
 
 H, E, I, K, EPS = 2048, 128, 48, 8, 1e-6
-LAYERS = int(os.environ.get("MOEDEC_LAYERS", "8"))
+LAYER_SET = [int(v) for v in os.environ.get("MOEDEC_LAYERS", "8").split(",")]
+LAYERS = max(LAYER_SET)
 TOKENS = [int(t) for t in os.environ.get("MOEDEC_TOKENS", "1,6,13").split(",")]
 KERNELS = os.environ.get("MOEDEC_KERNELS", "served,lowc").split(",")
-WINDOW, WINDOWS = 20, 9
+WINDOW, WINDOWS = int(os.environ.get("MOEDEC_WINDOW", "20")), int(os.environ.get("MOEDEC_WINDOWS", "9"))
+# MOEDEC_FP8=1: lowc runs the served fp8 experts (quantize_packed_fp8 at the first layer's scales, as constants)
+FP8 = os.environ.get("MOEDEC_FP8", "0") == "1"
 
 import torch_neuronx  # noqa: F401
 
@@ -39,7 +42,7 @@ from sglang_neuron.backend import stack
 from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_FALLBACK
 from sglang_neuron.models.qwen3_vl_moe import selective
-from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16, pack_expert_weights
+from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16, pack_expert_weights, quantize_packed_fp8
 try:  # the one-token kernel (plugin commits that have it)
     from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1
 except ImportError:
@@ -55,7 +58,13 @@ def served(x, gamma, rw, gu, dn, wpk):
                                      norm_topk_prob=True)
 
 
+FP8_SCALES = [None]
+
+
 def lowc(x, gamma, rw, gu, dn, wpk):
+    if FP8:
+        return LOWC(x, gamma.reshape(1, -1), rw, wpk, eps=EPS, fp8_gu_scale=FP8_SCALES[0][0],
+                    fp8_dn_scale=FP8_SCALES[0][1])
     return LOWC(x, gamma.reshape(1, -1), rw, wpk, eps=EPS)
 
 
@@ -72,7 +81,12 @@ def layer_weights(g):
     rw = (torch.randn(H, E, generator=g) * 0.05).to(torch.bfloat16)  # router [H, E] (served layout)
     gu = (torch.randn(E, H, 2, I, generator=g) * 0.02).to(torch.bfloat16)
     dn = (torch.randn(E, I, H, generator=g) * 0.02).to(torch.bfloat16)
-    return [gamma, rw, gu, dn, pack_expert_weights(gu, dn)]  # lowc reads the packed copy
+    pk = pack_expert_weights(gu, dn)  # lowc reads the packed copy
+    if FP8:
+        q, sc = quantize_packed_fp8(pk, H // 128 * 2 * I, FP8_SCALES[0])
+        FP8_SCALES[0] = FP8_SCALES[0] or sc
+        pk = q
+    return [gamma, rw, gu, dn, pk]
 
 
 def reference(x, gamma, rw, gu, dn, scale_late=False):
@@ -138,7 +152,7 @@ for T in TOKENS:
     distinct = len(set(idx.flatten().tolist()))
     outs, res = {}, {}
     for kern in KERNELS:
-        for n in (1, LAYERS):
+        for n in [1] + LAYER_SET:
             args = [x.to(dev)] + dev_w[:NW * n]
             try:
                 fn, out, built = compiled(kern, n, args)
@@ -169,6 +183,8 @@ for T in TOKENS:
                                               spread_us=round(max(times) - min(times), 1))), flush=True)
         if (kern, LAYERS) in res:
             per = (res[(kern, LAYERS)] - res[(kern, 1)]) / (LAYERS - 1)
+            for a_, b_ in zip(LAYER_SET, LAYER_SET[1:]):
+                print(f"MOEDEC slope kernel={kern} T={T} {a_}->{b_} layers {(res[(kern, b_)] - res[(kern, a_)]) / (b_ - a_):.2f} us a layer", flush=True)
             summary[(kern, T)] = per
             acc = rel_rms(outs[kern], ref)
             acc_late = rel_rms(outs[kern], ref_late)
