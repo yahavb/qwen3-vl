@@ -203,9 +203,11 @@ def _stream_one(a, messages, sampling, rid=None):
 
 
 def bench(a, prompts, sampling):
+    start = a.prompt_base
     for c in a.concurrency:
         results, lock, errors = [], threading.Lock(), []
-        counter = [0]
+        counter = [start]
+        start += a.rounds * c
 
         def stream(k):
             if a.stagger:
@@ -216,7 +218,7 @@ def bench(a, prompts, sampling):
                     counter[0] += 1
                 try:
                     rid = f"{a.rid_prefix}b{c}-{i}-{time.time_ns()}" if a.rid_prefix else None
-                    r = _stream_one(a, _messages(prompts, 1000 + i), sampling, rid=rid)
+                    r = _stream_one(a, _messages(prompts, i), sampling, rid=rid)
                 except Exception as error:  # noqa: BLE001
                     with lock:
                         errors.append(repr(error)[:200])
@@ -295,9 +297,54 @@ def gate(a, prompts, sampling):
     print(f"GATE tool-stream: {'PASS' if not bad else f'FAIL ({bad})'}")
 
 
+def _flush(url):
+    u = urllib.parse.urlparse(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=60)
+    conn.request("POST", "/flush_cache")
+    resp = conn.getresponse()
+    resp.read()
+    return resp.status
+
+
+def _diff(x, y):
+    i = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), None)
+    if i is None:
+        return "same" if len(x) == len(y) else f"prefix (lengths {len(x)} / {len(y)})"
+    return f"differ at char {i}: {x[max(0, i - 40):i + 40]!r} vs {y[max(0, i - 40):i + 40]!r}"
+
+
+def gate_flush(a, prompts, sampling):
+    """Greedy strict forced tool calls: flag-off twice with no cache flush, then with POST /flush_cache before every
+    request flag-off, flag-off, flag-on and non-streamed; each compared with the first flushed flag-off."""
+    bad = 0
+    for i in range(a.check_requests):
+        msgs = _messages(prompts, 3000 + i)
+        greedy = {"temperature": 0}
+
+        def streamed(side, flush):
+            if flush:
+                _flush(a.url)
+            rid = f"{'noearly-' if side == 'off' else ''}gatef-{i}-{time.time_ns()}"
+            _, ans = _stream(a.url, _body(a.model, msgs, "strict", a.check_tokens, True, greedy, rid=rid))
+            return f"{ans['name']}|{ans['arguments']}"
+
+        n1, n2 = streamed("off", False), streamed("off", False)
+        f1, f2, on = streamed("off", True), streamed("off", True), streamed("on", True)
+        _flush(a.url)
+        msg = json.loads(_post(a.url, _body(a.model, msgs, "strict", a.check_tokens, False, greedy)).read())
+        call = ((msg["choices"][0]["message"].get("tool_calls") or [{}])[0]).get("function", {})
+        ns = f"{call.get('name')}|{call.get('arguments')}"
+        print(f"GATEF {i} no flush off/off: {_diff(n1, n2)}")
+        print(f"GATEF {i} flushed off/off: {_diff(f1, f2)}")
+        print(f"GATEF {i} flushed on/off: {_diff(on, f1)}")
+        print(f"GATEF {i} flushed non-streamed/off: {_diff(ns, f1)}")
+        bad += 0 if on == f1 and ns == f1 else 1
+    print(f"GATEF tool-stream with flushes: {'PASS' if not bad else f'FAIL ({bad})'}")
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["check", "bench", "trace", "gate"])
+    p.add_argument("mode", choices=["check", "bench", "trace", "gate", "gate-flush"])
     p.add_argument("--url", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--tokenizer", required=True)
@@ -311,6 +358,7 @@ def main():
     p.add_argument("--sampling", default="greedy", choices=["greedy", "topk_topp"])
     p.add_argument("--dump")
     p.add_argument("--rid-prefix", default="", help="bench: rid prefix (noearly- keeps the parser's name timing)")
+    p.add_argument("--prompt-base", type=int, default=1000, help="bench: first prompt index (distinct per run)")
     p.add_argument("--trace-requests", type=int, default=5)
     p.add_argument("--trace-tokens", type=int, default=64)
     p.add_argument("--trace-out", default="/tmp/tft_trace/client.tsv")
@@ -318,10 +366,10 @@ def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(a.tokenizer)
-    prompts = make_prompts(tok, a.chat_in, 64, "g")
+    prompts = make_prompts(tok, a.chat_in, 1024, "g")
     sampling = ({"temperature": 0} if a.sampling == "greedy"
                 else {"temperature": 0.7, "top_p": 0.8, "top_k": 20})
-    {"check": check, "bench": bench, "trace": trace, "gate": gate}[a.mode](a, prompts, sampling)
+    {"check": check, "bench": bench, "trace": trace, "gate": gate, "gate-flush": gate_flush}[a.mode](a, prompts, sampling)
 
 
 if __name__ == "__main__":
