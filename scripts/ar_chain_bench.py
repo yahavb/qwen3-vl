@@ -59,9 +59,11 @@ def make(kind, n):
     return run
 
 
-x = (torch.randn(1, 2048, generator=torch.Generator().manual_seed(0)) * 0.5).to(torch.bfloat16).to(dev)
+# ARB_SHAPES: the all-reduced shapes, rows x columns (default the 1-row decode size); per shape the chain is rebuilt
+SHAPES = [tuple(int(v) for v in s.split("x")) for s in os.environ.get("ARB_SHAPES", "1x2048").split(",")]
 res = {}
-for kind in KINDS:
+for kind, (R, Cc) in [(k, sh) for sh in SHAPES for k in KINDS]:
+    x = (torch.randn(R, Cc, generator=torch.Generator().manual_seed(0)) * 0.5).to(torch.bfloat16).to(dev)
     for n in (1, N):
         fn = torch.compile(make(kind, n), backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
                            options=dict(_NO_EAGER_FALLBACK))
@@ -75,7 +77,7 @@ for kind in KINDS:
                 PROFILE_RANKS is None or str(rank) in PROFILE_RANKS.split(",")):
             from sglang_neuron.model_executor.profiling import device_profile
 
-            with device_profile(os.path.join(os.environ["ARB_PROFILE_DIR"], f"{kind}_r{rank}")):
+            with device_profile(os.path.join(os.environ["ARB_PROFILE_DIR"], f"{kind}_{R}x{Cc}_r{rank}")):
                 for _ in range(3):
                     o = fn(x)
                 o.cpu()
@@ -88,9 +90,9 @@ for kind in KINDS:
             o.cpu()
             times.append((time.perf_counter() - t) / WINDOW * 1e6)
         res[(kind, n)] = statistics.median(times)
-        log("ARB " + json.dumps(dict(kind=kind, n=n, us=round(res[(kind, n)], 1),
+        log("ARB " + json.dumps(dict(kind=kind, shape=f"{R}x{Cc}", n=n, us=round(res[(kind, n)], 1),
                                      spread_us=round(max(times) - min(times), 1))))
-    log(f"ARB RESULT {kind} alg_types={os.environ.get('NEURON_RT_CC_ALG_TYPES', 'default')} "
+    log(f"ARB RESULT {kind} shape={R}x{Cc} bytes={R * Cc * 2} alg_types={os.environ.get('NEURON_RT_CC_ALG_TYPES', 'default')} "
         f"per_ar_us={(res[(kind, N)] - res[(kind, 1)]) / (N - 1):.2f}")
 log("ARB DONE")
 dist.barrier()
