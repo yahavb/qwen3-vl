@@ -72,13 +72,21 @@ def make(n, B, torch_path=False):
         inputs = PagedDecodeInputs(table, update_idx, pos_ids, active_mask, max_context, blk_pre=blk_pre)
         h = x
         out = None
+        # ATTNDEC_INDEP=1 (measurement only): every layer reads the graph input x instead of the previous layer's
+        # output, so no layer waits for the one before (the outputs are summed); the gap to the chained slope bounds
+        # what starting a layer's input-independent work (KV gathers, weight loads) under the previous layer can save
+        indep = os.environ.get("ATTNDEC_INDEP", "0") == "1"
+        acc = None
         for i in range(n):
             gamma, w_qkv, qn, kn, wo, kc, vc = ws[NW * i:NW * (i + 1)]
             kw = dict(w_qkv=w_qkv, bias_qkv=None, q_norm=qn, k_norm=kn, norm_eps=EPS, cos=cos, sin=sin, k_cache=kc,
                       v_cache=vc, inputs=inputs, softmax_scale=D ** -0.5, w_out=wo, rms_gamma=gamma, rms_eps=EPS)
-            out = attention_decode_paged(h.unsqueeze(1), **kw)
-            h = (h.float() + out.float()).to(torch.bfloat16)
-        return out
+            out = attention_decode_paged((x if indep else h).unsqueeze(1), **kw)
+            if indep:
+                acc = out.float() if acc is None else acc + out.float()
+            else:
+                h = (h.float() + out.float()).to(torch.bfloat16)
+        return acc.to(out.dtype) if indep else out
     return run
 
 
