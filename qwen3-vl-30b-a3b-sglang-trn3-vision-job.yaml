@@ -337,6 +337,10 @@ spec:
             - {name: QWEN3_VL_IMAGE_PREFETCH, value: "1"}
             # the image processor takes the chat template's prompt ids instead of encoding the prompt a second time
             - {name: QWEN3_VL_PROMPT_IDS, value: "1"}
+            # a streamed forced tool call sends its id and function name with the first token instead of after the parser
+            # decodes the name (~10 tokens): first token 145-150 / 182-193 / 205-224 -> 83-88 / 90-94 / 94-95 ms at 1 / 6 / 13
+            # streams, same server; tool-call JSON identical with cache flushes; time to first argument unchanged
+            - {name: QWEN3_VL_TOOL_NAME_EARLY, value: "1"}
             # 1 logs each vision tower call's time with a device sync before the prefill: costs ~3 ms of image first
             # token (127 vs 124 ms paired), so off
             - {name: QWEN3_VL_VISION_TIMING, value: "0"}
