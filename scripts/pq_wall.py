@@ -69,6 +69,10 @@ for x in execs:
     row["(collective only)"] = int((~busy & ccm).sum())
     row["(idle)"] = int((~busy & ~ccm).sum())
     walls.append(nb)
+    if nb / 1000 >= float(os.environ.get("PQW_EACH_MS", "1e9")):
+        # PQW_EACH_MS=<ms>: each execution at least that long on its own line set (a prefill among decodes)
+        top = sorted(row.items(), key=lambda kv: -kv[1])[:int(os.environ.get("PQW_EACH_TOP", "16"))]
+        print(f"PQW exec {x} wall {nb / 1000:.3f} ms: " + "; ".join(f"{k} {v / 1000:.3f}" for k, v in top))
     for k, v in row.items():
         agg.setdefault(k, []).append(v)
 wall = float(np.median(walls))
