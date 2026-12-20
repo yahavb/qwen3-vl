@@ -20,24 +20,23 @@ for d in sys.argv[1:]:
     files = {f.split("/")[-1].replace(".parquet", ""): f for f in glob.glob(f"{d}/**/*.parquet", recursive=True)}
     if "Instruction" not in files:
         continue
-    df = pq.read_table(files["Instruction"], columns=["execution_index", "start_ts", "duration_ns",
+    df = pq.read_table(files["Instruction"], columns=["execution_index", "start_ts", "end_ts",
                                                        "nki_source_location"]).to_pandas()
-    if "pcore_idx" in pq.read_schema(files["Instruction"]).names:
-        pc = pq.read_table(files["Instruction"], columns=["pcore_idx"]).to_pandas()["pcore_idx"]
-        df = df[pc.to_numpy() == pc.min()]
     x0 = sorted(df["execution_index"].unique())[0]
     g = df[df["execution_index"] == x0].sort_values("start_ts")
     k = g[g["nki_source_location"].fillna("").astype(str).str.contains(want, regex=False)]
     s = k["start_ts"].to_numpy(np.int64)
-    e = s + k["duration_ns"].to_numpy(np.int64)
+    e = k["end_ts"].to_numpy(np.int64)
     cut = np.where(np.diff(s) > gap)[0] + 1
     spans[d] = [(int(e[i].max() - s[i].min())) / 1000 for i in np.split(np.arange(len(k)), cut)]
     if "CcOp" in files:
-        c = pq.read_table(files["CcOp"]).to_pandas()
-        c = c[c["operation"].astype(str).str.upper().str.contains("ALLREDUCE")].sort_values("start_ts")
-        lo, hi = g["start_ts"].min(), g["start_ts"].max() + g["duration_ns"].max()
+        c = pq.read_table(files["CcOp"]).to_pandas().sort_values("start_ts")
+        if d == sys.argv[1]:
+            print("PQS CcOp columns", list(c.columns), flush=True)
+            print(c.head(3).to_string()[:1500], flush=True)
+        lo, hi = g["start_ts"].min(), g["end_ts"].max()
         c = c[(c["start_ts"] >= lo) & (c["start_ts"] <= hi)]
-        ars[d] = (c["duration_ns"].to_numpy() / 1000).tolist()
+        ars[d] = ((c["end_ts"] - c["start_ts"]).to_numpy() / 1000).tolist()
     print(f"PQS rank {os.path.basename(d.rstrip('/'))}: {len(spans[d])} expert spans (median "
           f"{statistics.median(spans[d]):.1f} us), {len(ars.get(d, []))} all-reduces (median "
           f"{statistics.median(ars[d]) if ars.get(d) else 0:.1f} us)", flush=True)
