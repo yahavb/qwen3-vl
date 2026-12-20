@@ -64,7 +64,8 @@ for k in dma_tabs:
     if "pcore_idx" in t.columns and "pcore_idx" in df.columns and len(t):
         t = t[t["pcore_idx"] == df["pcore_idx"].iloc[0]]
     if qcol and scol and ecol and dq is None and len(t):
-        dq = (k, t[[qcol, scol, ecol]].rename(columns={qcol: "q", scol: "s", ecol: "e"}))
+        cols = [qcol, scol, ecol] + (["transfer_bytes"] if "transfer_bytes" in t.columns else [])
+        dq = (k, t[cols].rename(columns={qcol: "q", scol: "s", ecol: "e"}))
 
 order = np.argsort(lens)
 pick = [wins[i] for i in order[len(order) // 4: 3 * len(order) // 4]] if len(order) >= 4 else wins
@@ -117,6 +118,12 @@ for (ws, we) in pick:
             add(f"dmaq during-idle {qq}", float((m & idle).sum() * BIN / 1000))
             anyq |= m
         add("idle with a DMA queue moving", float((idle & anyq).sum() * BIN / 1000))
+        if "transfer_bytes" in q.columns:
+            qq = q[(q["s"] >= ws) & (q["e"] <= we)]
+            add("DMA MB moved in window", float(qq["transfer_bytes"].sum() / 1e6))
+            add("DMA GB/s over window", float(qq["transfer_bytes"].sum() / max(1, we - ws)))
+            add("DMA queue-busy (any) us", float(anyq.sum() * BIN / 1000))
+            add("DMA GB/s while any queue busy", float(qq["transfer_bytes"].sum() / max(1, anyq.sum() * BIN)))
         add("idle with nothing moving", float((idle & ~anyq).sum() * BIN / 1000))
     for (op, en_, ln), segs in lines_bins.items():
         m = np.zeros(nb, dtype=bool)
@@ -138,7 +145,8 @@ def med(k):
 
 print(f"PQA median over {n} middle layers (us a layer):")
 for k in ["window", "no engine computes", "idle with a DMA issue instruction running", "idle with only semaphore waits",
-          "idle with no instruction", "idle with a DMA queue moving", "idle with nothing moving"]:
+          "idle with no instruction", "idle with a DMA queue moving", "idle with nothing moving",
+          "DMA MB moved in window", "DMA GB/s over window", "DMA queue-busy (any) us", "DMA GB/s while any queue busy"]:
     print(f"PQA   {k:40s} {med(k):7.2f}")
 for pre in ("busy ", "serial "):
     for k in sorted(k for k in acc if k.startswith(pre)):
