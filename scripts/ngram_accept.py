@@ -20,7 +20,7 @@ from sglang_traffic_bench import make_prompts  # noqa: E402
 
 def walk_simple(ctx, out, k, max_n):
     """Plain O(L * max_n) prompt lookup: search backwards for the suffix's most recent earlier occurrence."""
-    seq = list(ctx)
+    seq = ids(ctx)
     t, steps, acc = 0, 0, 0
     while t < len(out):
         draft = []
@@ -42,6 +42,12 @@ def walk_simple(ctx, out, k, max_n):
         steps += 1
         acc += a
     return steps, acc
+
+
+def ids(x):
+    """apply_chat_template's token ids: a list, or the input_ids of the BatchEncoding newer transformers return."""
+    x = x["input_ids"] if hasattr(x, "keys") else x
+    return list(x[0] if x and isinstance(x[0], list) else x)
 
 
 def main():
@@ -73,7 +79,7 @@ def main():
             else:
                 ctx = tok.apply_chat_template(msgs, tools=TOOLS, tokenize=True, add_generation_prompt=True)
                 out_text = '<tool_call>\n{"name": "submit_report", "arguments": ' + text + "}\n</tool_call>"
-            samples.append(("tool" if kind in ("tool", "strict") else "json", list(ctx),
+            samples.append(("tool" if kind in ("tool", "strict") else "json", ids(ctx),
                             tok(out_text, add_special_tokens=False)["input_ids"]))
     if a.chat:
         import vision_prompt
@@ -84,7 +90,7 @@ def main():
             v = d.get(key)
             for o in (v if isinstance(v, list) else [v]):
                 if isinstance(o, dict) and o.get("answer"):
-                    samples.append(("chat", list(ctx), tok(o["answer"], add_special_tokens=False)["input_ids"]))
+                    samples.append(("chat", ids(ctx), tok(o["answer"], add_special_tokens=False)["input_ids"]))
     for kind in ("tool", "json", "chat"):
         S = [s for s in samples if s[0] == kind]
         if not S:
