@@ -161,6 +161,10 @@ for T in TOKENS:
                 print(f"MOEDEC {kern} T={T} layers={n}: FAILED {type(err).__name__}: {str(err)[:3000]}", flush=True)
                 traceback.print_exc(limit=-12)
                 break
+            import hashlib
+            print(f"MOEDEC sha256 kernel={kern} T={T} layers={n} "
+                  f"{hashlib.sha256(out.cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16]}",
+                  flush=True)
             if n == 1:
                 outs[kern] = out.float().reshape(T, H)
                 if os.environ.get("MOEDEC_PROFILE_DIR"):
