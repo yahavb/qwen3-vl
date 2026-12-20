@@ -36,7 +36,7 @@ LAYERS = max(LAYER_SET)
 TOKENS = [int(t) for t in os.environ.get("ATTNDEC_TOKENS", "1").split(",")]
 CTX = int(os.environ.get("ATTNDEC_CTX", "2048"))
 POS = int(os.environ.get("ATTNDEC_POS", "1400"))
-POOL_PAGES = 257
+POOL_PAGES = int(os.environ.get("ATTNDEC_POOL_PAGES", "257"))
 WINDOW, WINDOWS = int(os.environ.get("ATTNDEC_WINDOW", "20")), int(os.environ.get("ATTNDEC_WINDOWS", "9"))
 
 import torch_neuronx  # noqa: F401
