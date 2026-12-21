@@ -48,7 +48,10 @@ from sglang_neuron.model_executor.graph_runner import COMPILER_ARGS, _NO_EAGER_F
 from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs
 
 dev = torch.device("neuron", 0)
-NW = 7  # tensors a layer
+# ATTNDEC_HEADSPLIT=1 (QWEN3_VL_MOE_ATTN_HEADSPLIT, 1 row): each layer also carries the per-core QKV columns and
+# output rows (query head c, K, V / rows of head c) the serving model loads, and the device call is the headsplit one
+HS = os.environ.get("ATTNDEC_HEADSPLIT", "0") == "1"
+NW = 11 if HS else 7  # tensors a layer
 
 
 def layer_weights(g):
@@ -59,7 +62,11 @@ def layer_weights(g):
     w_out = (torch.randn(NQ * D, H, generator=g) * 0.02).to(torch.bfloat16)
     k_cache = torch.randn(POOL_PAGES, 1, PAGE, D, generator=g).to(torch.bfloat16)
     v_cache = torch.randn(POOL_PAGES, 1, PAGE, D, generator=g).to(torch.bfloat16)
-    return [gamma, w_qkv, q_norm, k_norm, w_out, k_cache, v_cache]
+    ws = [gamma, w_qkv, q_norm, k_norm, w_out, k_cache, v_cache]
+    if HS:
+        ws += [torch.cat([w_qkv[:, c * D:(c + 1) * D], w_qkv[:, NQ * D:]], dim=1).contiguous() for c in range(2)]
+        ws += [w_out[c * D:(c + 1) * D].contiguous() for c in range(2)]
+    return ws
 
 
 def make(n, B, torch_path=False):
@@ -82,7 +89,19 @@ def make(n, B, torch_path=False):
         fused = os.environ.get("ATTNDEC_RESID", "0") == "1"
         prev = None
         for i in range(n):
-            gamma, w_qkv, qn, kn, wo, kc, vc = ws[NW * i:NW * (i + 1)]
+            gamma, w_qkv, qn, kn, wo, kc, vc = ws[NW * i:NW * i + 7]
+            if HS and x.device.type != "cpu":
+                import dataclasses
+
+                q0, q1, o0, o1 = ws[NW * i + 7:NW * (i + 1)]
+                one = dataclasses.replace(inputs, active_mask=inputs.active_mask[:, :, :1].contiguous(), blk_pre=None)
+                part = attention_decode_paged(
+                    h.unsqueeze(1), w_qkv=q0, w_qkv_b=q1, w_out=o0, w_out_b=o1, bias_qkv=None, q_norm=qn, k_norm=kn,
+                    norm_eps=EPS, cos=cos, sin=sin, k_cache=kc, v_cache=vc, inputs=one, softmax_scale=D ** -0.5,
+                    rms_gamma=gamma, rms_eps=EPS)
+                out = (part[0:1].float() + part[1:2].float()).to(torch.bfloat16)
+                h = (h.float() + out.float()).to(torch.bfloat16)
+                continue
             kw = dict(w_qkv=w_qkv, bias_qkv=None, q_norm=qn, k_norm=kn, norm_eps=EPS, cos=cos, sin=sin, k_cache=kc,
                       v_cache=vc, inputs=inputs, softmax_scale=D ** -0.5, w_out=wo, rms_gamma=gamma, rms_eps=EPS)
             if fused and prev is not None:
