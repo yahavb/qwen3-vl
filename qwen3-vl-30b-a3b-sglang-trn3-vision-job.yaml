@@ -346,6 +346,15 @@ spec:
             # (sglang-neuron vision bdf8fdb, default off): split serving 26 streams 53.5 -> 101.0 tok/s, 26-row step
             # 18.66 -> 9.88 ms; 13 streams unchanged (13 rows byte-identical); image and text identical.
             # - {name: QWEN3_VL_LOWC_WIDE, value: "1"}
+            # 2..16-row decode expert kernel: overflow tiles right after the first main tile, the layer's first residual
+            # add in the kernel, bf16 output (sglang-neuron vision 2ff94de, default off; uncomment all three, not with
+            # QWEN3_VL_LOWC_WIDE, which needs fp32 output). Normal server, one pod, two pairs: 13 streams 100.6 / 100.4
+            # -> 105.3 / 105.0 tok/s (+4.6%, just under the +5% line), 13-row step 8.56 -> 8.22 ms, 6 streams +2..7%,
+            # 1 stream flat; image, text 4/4 and 13/13 constrained identical (one forced call's near-tie flips run to
+            # run in the control too).
+            # - {name: QWEN3_VL_LOWC_OVSTEP, value: "1"}
+            # - {name: QWEN3_VL_LOWC_RESID, value: "1"}
+            # - {name: QWEN3_VL_MOE_LOWC_OUT_BF16, value: "1"}
             # Under topk_topp the decode compiles at -O2 (sglang-neuron vision a222d37, default 1; 0 keeps the older -O1):
             # 1 / 6 / 13 streams 268.5 / 142.1 / 102.1 vs 250.7 / 131.6 / 97.3 tok/s on the same node, seeded sampled answers
             # identical, teacher-forced gate 411/417 (-O1 409/417)
