@@ -312,6 +312,13 @@ spec:
             # mask rows together (sglang-neuron vision c9b7da8). Forced tool calls at 13 streams greedy 93.1/93.5 vs 87.6-89.3,
             # topk_topp 100.0/100.2 vs 89.1-90.5 tok/s; 1 stream -0.5%; constrained answers 13/13 identical.
             # - {name: SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT, value: "1"}
+            # On a split-serving prefill server (--disaggregation-mode prefill) uncomment the line below, and start the
+            # balancer with --prefill-first-token: a streamed request's first token (plain text, or a forced tool call's
+            # id and name with QWEN3_VL_TOOL_NAME_EARLY) goes to the client from the prefill while the KV still moves
+            # (sglang-neuron vision 408d118). First token, same servers: chat 85-91 -> 76-78 ms at 1 stream, 89-97 ->
+            # 77-82 at 6/13; forced tool calls 97-98 / 106-108 / 109-112 -> 88-89 / 96-97 / 93-100 ms at 1 / 6 / 13;
+            # first argument, decode pace and moderation end to end unchanged; 13/13 constrained, image and text identical.
+            # - {name: SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN, value: "1"}
             # Under topk_topp the decode compiles at -O2 (sglang-neuron vision a222d37, default 1; 0 keeps the older -O1):
             # 1 / 6 / 13 streams 268.5 / 142.1 / 102.1 vs 250.7 / 131.6 / 97.3 tok/s on the same node, seeded sampled answers
             # identical, teacher-forced gate 411/417 (-O1 409/417)
