@@ -308,6 +308,10 @@ spec:
             # - {name: SGLANG_NEURON_DEVICE_GRAMMAR, value: "1"}
             # - {name: SGLANG_NEURON_SAMPLER, value: "topk_topp"}
             # and serve tool calls with the qwen parser: EXTRA_SERVER_ARGS "--tool-call-parser qwen" (above)
+            # On a split-serving decode server (--disaggregation-mode decode) also uncomment: the host ranks fill the grammar
+            # mask rows together (sglang-neuron vision c9b7da8). Forced tool calls at 13 streams greedy 93.1/93.5 vs 87.6-89.3,
+            # topk_topp 100.0/100.2 vs 89.1-90.5 tok/s; 1 stream -0.5%; constrained answers 13/13 identical.
+            # - {name: SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT, value: "1"}
             # Under topk_topp the decode compiles at -O2 (sglang-neuron vision a222d37, default 1; 0 keeps the older -O1):
             # 1 / 6 / 13 streams 268.5 / 142.1 / 102.1 vs 250.7 / 131.6 / 97.3 tok/s on the same node, seeded sampled answers
             # identical, teacher-forced gate 411/417 (-O1 409/417)
