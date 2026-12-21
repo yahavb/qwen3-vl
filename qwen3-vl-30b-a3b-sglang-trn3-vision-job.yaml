@@ -307,6 +307,10 @@ spec:
             # docs/TRAFFIC_LOOP.md, Customer asks). Test: scripts/sglang_grammar_bench.py check / bench.
             # - {name: SGLANG_NEURON_DEVICE_GRAMMAR, value: "1"}
             # - {name: SGLANG_NEURON_SAMPLER, value: "topk_topp"}
+            # forced tool calls' arguments may start with JSON whitespace (the model's own ' {"'; SGLang's grammar masked
+            # it): non-strict calls with bad arguments 21/42 and 19/42 -> 0/42 at 1 and 13 streams, strict calls valid
+            # either way but no longer token-identical, so opt-in; decode speed unchanged (sglang-neuron vision 1655321)
+            # - {name: SGLANG_NEURON_TOOL_ARGS_WS, value: "1"}
             # and serve tool calls with the qwen parser: EXTRA_SERVER_ARGS "--tool-call-parser qwen" (above)
             # On a split-serving decode server (--disaggregation-mode decode) also uncomment: the host ranks fill the grammar
             # mask rows together (sglang-neuron vision c9b7da8). Forced tool calls at 13 streams greedy 93.1/93.5 vs 87.6-89.3,
