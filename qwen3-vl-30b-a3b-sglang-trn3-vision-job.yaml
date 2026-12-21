@@ -329,14 +329,14 @@ spec:
             # streams 231-239 -> 132-133 ms; chat and tool calls unchanged; the prefill also compiles and holds the
             # decode graphs; short-answer, image, text and 13/13 constrained answers identical.
             # - {name: SGLANG_NEURON_PD_PREFILL_LOCAL, value: "1"}
+            # With it, the balancer's --local-max-outstanding 1 (sglang-neuron vision 4217a44, default 0 = above) also
+            # runs a short request on the prefill while one prefill is outstanding. Mixed customer replay: moderation
+            # p50 135 -> 134 ms, p90 273-291 -> 157-163 ms; chat decode +3-4%; image, text, 13/13 constrained identical.
             # The scheduler hands incoming requests to its 16 ranks over shared memory instead of a gloo broadcast (a PD
             # decode always does). Every loop iteration paid 0.22 ms for it, which kept the 1-stream greedy-tail step
             # host-bound (sglang-neuron vision b86e7ba, default off). Normal server, same pod: moderation alone 120.1 /
             # 120.4 -> 117.0 / 117.2 ms; beside 12 chat, chat 1 / 13 streams unchanged; image, text, 13/13 identical.
             # - {name: SGLANG_NEURON_REQUEST_BROADCAST_SHM, value: "1"}
-            # With it, the balancer's --local-max-outstanding 1 (sglang-neuron vision 4217a44, default 0 = above) also
-            # runs a short request on the prefill while one prefill is outstanding. Mixed customer replay: moderation
-            # p50 135 -> 134 ms, p90 273-291 -> 157-163 ms; chat decode +3-4%; image, text, 13/13 constrained identical.
             # Above 16 decode rows (more than 16 streams on one decode server), the expert kernel keeps the fast layout
             # (sglang-neuron vision bdf8fdb, default off): split serving 26 streams 53.5 -> 101.0 tok/s, 26-row step
             # 18.66 -> 9.88 ms; 13 streams unchanged (13 rows byte-identical); image and text identical.
