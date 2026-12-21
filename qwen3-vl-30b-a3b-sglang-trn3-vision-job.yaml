@@ -319,6 +319,12 @@ spec:
             # 77-82 at 6/13; forced tool calls 97-98 / 106-108 / 109-112 -> 88-89 / 96-97 / 93-100 ms at 1 / 6 / 13;
             # first argument, decode pace and moderation end to end unchanged; 13/13 constrained, image and text identical.
             # - {name: SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN, value: "1"}
+            # Also on a split-serving prefill server, with the balancer's --local-max-tokens 32: a request of at most 32
+            # output tokens (moderation), sent while no prefill is outstanding, runs whole on the prefill with no KV
+            # hand-off (sglang-neuron vision b9aa05b, default off). Moderation alone 139-141 -> 130-131 ms, beside 12 chat
+            # streams 231-239 -> 132-133 ms; chat and tool calls unchanged; the prefill also compiles and holds the
+            # decode graphs; short-answer, image, text and 13/13 constrained answers identical.
+            # - {name: SGLANG_NEURON_PD_PREFILL_LOCAL, value: "1"}
             # Above 16 decode rows (more than 16 streams on one decode server), the expert kernel keeps the fast layout
             # (sglang-neuron vision bdf8fdb, default off): split serving 26 streams 53.5 -> 101.0 tok/s, 26-row step
             # 18.66 -> 9.88 ms; 13 streams unchanged (13 rows byte-identical); image and text identical.
