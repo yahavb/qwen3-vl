@@ -355,6 +355,23 @@ spec:
             # - {name: QWEN3_VL_LOWC_OVSTEP, value: "1"}
             # - {name: QWEN3_VL_LOWC_RESID, value: "1"}
             # - {name: QWEN3_VL_MOE_LOWC_OUT_BF16, value: "1"}
+            # EAGLE-3 speculative decode (sglang-neuron vision 681be4a, q3vl-spec-eagle3 2f85990; every flag off by default).
+            # Mixed customer replay, same pod, decode p50 per stream, plain -> speculative: greedy chat 87.0 -> 162.8, image
+            # 86.9 -> 162.1, tool calls 86.2 -> 125.0, moderation 92.9 -> 132.6 tok/s, chat end to end 4.70 -> 2.56 s; sampled
+            # chat 94.5 -> 162.4, image 94.4 -> 172.7, tool 91.6 -> 126.9, moderation 96.7 -> 123.5; 0 errors; first token
+            # unchanged (measured with SGLANG_NEURON_SAMPLER topk_topp and the device grammar on). Fetch the draft head (public)
+            # into its own new dir on the node cache, e.g.
+            #   huggingface-cli download AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 --local-dir /cache/hf_eagle3
+            # then add "--speculative-algorithm NEURON_EAGLE3" to EXTRA_SERVER_ARGS (overlap schedule stays on) and uncomment:
+            # - {name: QWEN3_VL_SPEC_EAGLE3, value: "/cache/hf_eagle3"}
+            # draft tokens a step (2) up to QWEN3_VL_SPEC_K_ROWS decode rows (8), QWEN3_VL_SPEC_K_WIDE (1) above them
+            # - {name: QWEN3_VL_SPEC_K, value: "2"}
+            # - {name: QWEN3_VL_SPEC_K_ROWS, value: "8"}
+            # - {name: QWEN3_VL_SPEC_K_WIDE, value: "1"}
+            # constrained rows (tool calls) draft too, under a per-position grammar mask; needs the device grammar
+            # (SGLANG_NEURON_DEVICE_GRAMMAR and SGLANG_NEURON_TOOL_ARGS_WS above). Default 1 when speculative decode is on;
+            # 0 verifies constrained rows with no drafts (forced tool calls 128 / 75 / 63 vs 211 / 110 / 76 tok/s at 1 / 6 / 13)
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_DRAFTS, value: "1"}
             # Under topk_topp the decode compiles at -O2 (sglang-neuron vision a222d37, default 1; 0 keeps the older -O1):
             # 1 / 6 / 13 streams 268.5 / 142.1 / 102.1 vs 250.7 / 131.6 / 97.3 tok/s on the same node, seeded sampled answers
             # identical, teacher-forced gate 411/417 (-O1 409/417)
