@@ -327,6 +327,12 @@ spec:
             # 1 / 6 / 13 streams 268.5 / 142.1 / 102.1 vs 250.7 / 131.6 / 97.3 tok/s on the same node, seeded sampled answers
             # identical, teacher-forced gate 411/417 (-O1 409/417)
             - {name: SGLANG_NEURON_SAMPLED_DECODE_O2, value: "1"}
+            # Under topk_topp: all-greedy decode steps (temperature 0) up to 7 rows run a second program whose tail is the
+            # greedy sampler (sglang-neuron vision 7cb793d, default off). Customer config, same pod: 1 stream 293.5 / 276.4 /
+            # 287.4 vs 267.2 / 267.2 / 266.7 tok/s, moderation 117-118 vs 126-127 ms, 6 streams 149.2 vs 141.6, 13 streams and
+            # half-greedy / half-sampled traffic unchanged; image gate, seeded sampled answers and 13/13 constrained answers
+            # identical. Adds 18 decode programs (~2 min more warm-up from cache, ~20 min cold). Sampled requests unchanged.
+            # - {name: SGLANG_NEURON_SAMPLER_GREEDY_TAIL, value: "1"}
             # 1-token MoE kernel without the cross-core exchange (each core's partial of the whole row, the graph all-reduce sums 32): 1 stream 280.18 vs 279.37 same node, 280.38 vs 279.1-279.9 on a second node; 13 streams flat; gate pass
             - {name: QWEN3_VL_MOE_T1_NOX, value: "1"}
             # attention decode split across the two cores by query head (no QKV exchange, no context merge): 1 stream 281.99 vs 280.4 (.22), 284.13 (.9), 283.40 with R4 (.59); 6 and 13 streams flat; gate pass
