@@ -341,7 +341,13 @@ spec:
             # decode always does). Every loop iteration paid 0.22 ms for it, which kept the 1-stream greedy-tail step
             # host-bound (sglang-neuron vision b86e7ba, default off). Normal server, same pod: moderation alone 120.1 /
             # 120.4 -> 117.0 / 117.2 ms; beside 12 chat, chat 1 / 13 streams unchanged; image, text, 13/13 identical.
+            # On a split-serving prefill with SGLANG_NEURON_PD_PREFILL_LOCAL it matters more: moderation on the local
+            # path 128.7 / 126.5 -> 118.4 / 118.8 ms, beside 12 chat 127 / 128 -> 119 / 122 ms (with the poll below).
             # - {name: SGLANG_NEURON_REQUEST_BROADCAST_SHM, value: "1"}
+            # On a split-serving prefill: its transfer worker polls the KV WRITEs every 100 us, not 1 ms (sglang-neuron
+            # vision f3e23a8, default 1000). KV send to decode pickup chat 7.95 -> 6.75 ms, moderation 5.05 -> 4.45;
+            # second token after the first -0.6 to -0.8 ms; chat and tool calls unchanged; gates identical.
+            # - {name: SGLANG_NEURON_NIXL_AWAIT_POLL_US, value: "100"}
             # Above 16 decode rows (more than 16 streams on one decode server), the expert kernel keeps the fast layout
             # (sglang-neuron vision bdf8fdb, default off): split serving 26 streams 53.5 -> 101.0 tok/s, 26-row step
             # 18.66 -> 9.88 ms; 13 streams unchanged (13 rows byte-identical); image and text identical.
