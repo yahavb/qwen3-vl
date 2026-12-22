@@ -362,8 +362,8 @@ spec:
             # 18.66 -> 9.88 ms; 13 streams unchanged (13 rows byte-identical); image and text identical.
             # - {name: QWEN3_VL_LOWC_WIDE, value: "1"}
             # 2..16-row decode expert kernel: overflow tiles right after the first main tile, the layer's first residual
-            # add in the kernel, bf16 output (sglang-neuron vision 2ff94de, default off; uncomment all three, not with
-            # QWEN3_VL_LOWC_WIDE, which needs fp32 output). Normal server, one pod, two pairs: 13 streams 100.6 / 100.4
+            # add in the kernel, bf16 output (sglang-neuron vision 2ff94de, default off; uncomment all three; with
+            # QWEN3_VL_LOWC_WIDE since vision 901e69b, see the speculative verify stack below). Normal server, one pod, two pairs: 13 streams 100.6 / 100.4
             # -> 105.3 / 105.0 tok/s (+4.6%, just under the +5% line), 13-row step 8.56 -> 8.22 ms, 6 streams +2..7%,
             # 1 stream flat; image, text 4/4 and 13/13 constrained identical (one forced call's near-tie flips run to
             # run in the control too).
@@ -387,6 +387,16 @@ spec:
             # (SGLANG_NEURON_DEVICE_GRAMMAR and SGLANG_NEURON_TOOL_ARGS_WS above). Default 1 when speculative decode is on;
             # 0 verifies constrained rows with no drafts (forced tool calls 128 / 75 / 63 vs 211 / 110 / 76 tok/s at 1 / 6 / 13)
             # - {name: QWEN3_VL_SPEC_GRAMMAR_DRAFTS, value: "1"}
+            # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
+            # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
+            # which now also apply to the wide layout): decode mask iota made first in the attention kernel, RoPE / position /
+            # mask loads on the Scalar DMA queue, the residual add in the expert kernel up to 64 rows. One pod, one pair: chat
+            # 13 streams 147.3 -> 158.6 tok/s a stream (+7.7%), 6 streams 217.7 -> 222.3, 1 stream 387.2 -> 414.4; 26-row
+            # layer 178 -> 166 us (experts 76.8 -> 70.7, attention 73.4 -> 67.6); image identical, 12/13 constrained
+            # identical (the control flips the same near-tie run to run), teacher-forced top-1 0.9685 / 0.9670 vs 0.9666 / 0.9670
+            # - {name: QWEN3_VL_MOE_ATTN_IOTA_EARLY, value: "1"}
+            # - {name: QWEN3_VL_MOE_ATTN_SMALL_ACT, value: "1"}
+            # - {name: QWEN3_VL_LOWC_RESID_MAX, value: "64"}
             # Under topk_topp the decode compiles at -O2 (sglang-neuron vision a222d37, default 1; 0 keeps the older -O1):
             # 1 / 6 / 13 streams 268.5 / 142.1 / 102.1 vs 250.7 / 131.6 / 97.3 tok/s on the same node, seeded sampled answers
             # identical, teacher-forced gate 411/417 (-O1 409/417)
