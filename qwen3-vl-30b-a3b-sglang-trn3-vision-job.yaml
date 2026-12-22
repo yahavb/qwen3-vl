@@ -285,6 +285,15 @@ spec:
             # 70.8-76.8 / 52.4-57.7 / 76.0-85.2 (traced pair: prefill 67.9 -> 64.0 / 52.3 -> 47.4 / 66.5 -> 61.9 ms); image,
             # text and 13 forced tool calls identical; opt-in
             # - {name: SGLANG_NEURON_MOE_BLOCK_MAP, value: "1"}
+            # a 1536-token prefill graph under the 2048 chunk (sglang-neuron vision, 8883fa2): 1.2k chat and image
+            # prompts stop padding to 2048; first token chat -9 ms (75 -> 66), image -5 ms; teacher-forced fp32 gate inside
+            # the control's spread; opt-in
+            # - {name: SGLANG_NEURON_PREFILL_EXTRA_BUCKETS, value: "1536"}
+            # packed multi-request prefill: up to 4 prompts that arrive together share one prefill (sglang-neuron vision,
+            # 8883fa2): 13-request burst mean first token -23% text, -18% image; teacher-forced fp32 gate inside the
+            # control's spread; opt-in
+            # - {name: SGLANG_NEURON_PREFILL_PACK, value: "4"}
+            # - {name: SGLANG_NEURON_PREFILL_PACK_SEGMENT, value: "1536"}
             # residual stream row-sharded in prefill (reduce-scatter/all-gather); same CPU-reference score as off.
             # Both on, clean pair: image first token 130 -> 109 ms, text 89 -> 71 ms
             - {name: QWEN3_VL_PREFILL_SP, value: "1"}
