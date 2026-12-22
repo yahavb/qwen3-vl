@@ -295,6 +295,12 @@ spec:
             # - {name: SGLANG_NEURON_MOE_B128_NOBAR, value: "1"}
             # - {name: SGLANG_NEURON_MOE_HYBRID_IDX_HWDGE, value: "2"}
             # - {name: SGLANG_NEURON_MOE_HYBRID_GU_CONTIG, value: "1"}
+            # the segmented prefill attention kernel's fresh prefill outside its dynamic loops: one loop for every prior
+            # region, one normalize after it, the 512/1024-bucket K load as one DMA transpose (sglang-neuron vision,
+            # 2a97259); byte-equal for every prior length. Microbench one rank 205 -> 152 us a layer at 1024, 289 -> 244
+            # at 2048; on top of the expert block rework, traced prefill chat 58.7, moderation 43.8, image 57.5 ms
+            # (-2.6..-2.8); a partial-prior hit not slower (43.2 vs 43.4); gates and teacher-forced identical; opt-in
+            # - {name: SGLANG_NEURON_PREFILL_ATTN_FRESH, value: "1"}
             # a 1536-token prefill graph under the 2048 chunk (sglang-neuron vision, 8883fa2): 1.2k chat and image
             # prompts stop padding to 2048; first token chat -9 ms (75 -> 66), image -5 ms; teacher-forced fp32 gate inside
             # the control's spread; opt-in
