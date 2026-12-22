@@ -403,6 +403,17 @@ spec:
             # (SGLANG_NEURON_DEVICE_GRAMMAR and SGLANG_NEURON_TOOL_ARGS_WS above). Default 1 when speculative decode is on;
             # 0 verifies constrained rows with no drafts (forced tool calls 128 / 75 / 63 vs 211 / 110 / 76 tok/s at 1 / 6 / 13)
             # - {name: QWEN3_VL_SPEC_GRAMMAR_DRAFTS, value: "1"}
+            # Split serving with speculative decode (sglang-neuron vision e548aba, q3vl-spec-pd 48017a3; default off). Set the
+            # four QWEN3_VL_SPEC_* lines above and "--speculative-algorithm NEURON_EAGLE3" on BOTH the prefill and the decode
+            # server (the prefill sends the draft head's last-row features with the KV; the decode seeds new rows from them),
+            # decode buckets "1 8 16", and "--watchdog-timeout 3600" on the prefill (it compiles on its first request). Run
+            # split servers unpinned (a 16-core taskset halved the plain split's replay). Same pods, node -95, full-stack
+            # split (prefill-local, prefill first token, --local-max-outstanding 1, SGLANG_NEURON_MOE_BLOCK_MAP=1), plain
+            # split -> speculative split, tok/s a stream p50: chat 298 / 167 / 124 -> 316 / 216 / 176 at 1 / 6 / 13 streams,
+            # tool calls 195 / 120 / 98 -> 212 / 126 / 100; mixed replay greedy chat 135 -> 189, image 138 -> 196, tool
+            # calls 125 -> 139 (sampled 127 -> 181, 131 -> 195, 118 -> 141); first token unchanged; 0 errors. Moderation is
+            # about 6 ms slower: end to end p50 121 -> 127 ms greedy in the mix (118 -> 122 alone), so a deployment that
+            # cares most about moderation latency may keep speculative decode off on split serving.
             # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
             # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
             # which now also apply to the wide layout): decode mask iota made first in the attention kernel, RoPE / position /
