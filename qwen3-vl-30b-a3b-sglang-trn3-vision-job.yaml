@@ -395,10 +395,12 @@ spec:
             #   huggingface-cli download AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 --local-dir /cache/hf_eagle3
             # then add "--speculative-algorithm NEURON_EAGLE3" to EXTRA_SERVER_ARGS (overlap schedule stays on) and uncomment:
             # - {name: QWEN3_VL_SPEC_EAGLE3, value: "/cache/hf_eagle3"}
-            # draft tokens a step (2) up to QWEN3_VL_SPEC_K_ROWS decode rows (8), QWEN3_VL_SPEC_K_WIDE (1) above them
+            # draft tokens a step (2) at every decode bucket: QWEN3_VL_SPEC_K_ROWS 0 (the plugin default). With the split
+            # serving early bind below, 2 drafts beat 1 at 13 streams too (sglang-neuron vision b512cf8): chat 1.69 -> 2.15
+            # tokens a step, step 9.14 -> 11.08 ms, 185.0 -> 193.8 tok/s a stream; tool calls 130.3 -> 133.1; 13/13
+            # constrained answers identical, teacher-forced 4534/4696 on both. The older cap was K_ROWS 8 with K_WIDE 1.
             # - {name: QWEN3_VL_SPEC_K, value: "2"}
-            # - {name: QWEN3_VL_SPEC_K_ROWS, value: "8"}
-            # - {name: QWEN3_VL_SPEC_K_WIDE, value: "1"}
+            # - {name: QWEN3_VL_SPEC_K_ROWS, value: "0"}
             # constrained rows (tool calls) draft too, under a per-position grammar mask; needs the device grammar
             # (SGLANG_NEURON_DEVICE_GRAMMAR and SGLANG_NEURON_TOOL_ARGS_WS above). Default 1 when speculative decode is on;
             # 0 verifies constrained rows with no drafts (forced tool calls 128 / 75 / 63 vs 211 / 110 / 76 tok/s at 1 / 6 / 13)
@@ -414,6 +416,21 @@ spec:
             # calls 125 -> 139 (sampled 127 -> 181, 131 -> 195, 118 -> 141); first token unchanged; 0 errors. Moderation is
             # about 6 ms slower: end to end p50 121 -> 127 ms greedy in the mix (118 -> 122 alone), so a deployment that
             # cares most about moderation latency may keep speculative decode off on split serving.
+            # On split serving with speculative decode, uncomment on BOTH servers: the prefill sends the EAGLE-3 draft
+            # model's prompt state with the KV, so the decode drafts from the real prompt (sglang-neuron vision 416be55,
+            # default off). Chat at 13 streams 180 -> 195 tok/s a stream (+8%), tool calls +3-5%; teacher-forced gate pass.
+            # - {name: QWEN3_VL_SPEC_PD_EARLY_BIND, value: "1"}
+            # Speculative tool calls on a split decode server: the host ranks fill the per-position grammar masks together
+            # (sglang-neuron vision a8c92f6, default off): forced tool calls at 13 streams 94-96 -> 116 tok/s (+22%), 6
+            # streams +15%; masks equal on 7000 checked steps. With it, the grammar step's host path in plain Python
+            # (vision 3b559a9, default off): 13 streams +4.3%, 6 streams +3.5%, 1 stream +3.4%, chat flat.
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT, value: "1"}
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_LEAN, value: "1"}
+            # The decode attention's input norm and QKV projection whole on each core of the LNC2 pair, with the vector
+            # engine output store (sglang-neuron vision db468b5, both default off; uncomment both): chat at 13 streams
+            # 182.0 -> 189.0 tok/s (+3.8%), step 9.57 -> 9.14 ms, teacher-forced equal.
+            # - {name: QWEN3_VL_MOE_ATTN_QKV_NOSHARD, value: "1"}
+            # - {name: QWEN3_VL_LOWC_OMS, value: "vector"}
             # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
             # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
             # which now also apply to the wide layout): decode mask iota made first in the attention kernel, RoPE / position /
