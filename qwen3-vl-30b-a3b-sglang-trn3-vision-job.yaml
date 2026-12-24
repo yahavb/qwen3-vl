@@ -450,7 +450,7 @@ spec:
             # The verify sampler's shard scores and first maximum in one NKI kernel, and the pool filter and draw in
             # another (sglang-neuron vision d2746a3, default off): 39-row verify sampler 939 -> 572 us, 13-stream step -3.4%
             # chat / -3.2% tool calls, 1 and 6 streams -2..3%; 0 token differences over 10,452 rows greedy and sampled.
-            # With late mask, needs sglang-neuron vision 54c2f4d or later (the crash was the late-mask redo, not this flag).
+            # Needs sglang-neuron vision db72bd8 or later (NaN rows gave an out-of-vocab index), and with late mask 54c2f4d or later.
             # - {name: SGLANG_NEURON_SAMPLER_FUSED, value: "1"}
             # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
             # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
