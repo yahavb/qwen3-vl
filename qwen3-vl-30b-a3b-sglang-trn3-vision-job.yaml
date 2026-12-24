@@ -426,6 +426,11 @@ spec:
             # (vision 3b559a9, default off): 13 streams +4.3%, 6 streams +3.5%, 1 stream +3.4%, chat flat.
             # - {name: QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT, value: "1"}
             # - {name: QWEN3_VL_SPEC_GRAMMAR_LEAN, value: "1"}
+            # With both, the speculative grammar step launches behind the step in flight and the host writes the mask
+            # after launch; a late write is caught on every rank and the step redone (sglang-neuron vision b5fe962,
+            # default off): forced tool calls 13 streams 128 -> 162 tok/s a stream (+26%), 6 streams +32%, 1 stream
+            # +35%; chat unchanged; 13/13 constrained identical, teacher-forced 4534/4696 on both, 0 wrong tokens.
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_LATE_MASK, value: "1"}
             # The decode attention's input norm and QKV projection whole on each core of the LNC2 pair, with the vector
             # engine output store (sglang-neuron vision db468b5, both default off; uncomment both): chat at 13 streams
             # 182.0 -> 189.0 tok/s (+3.8%), step 9.57 -> 9.14 ms, teacher-forced equal.
