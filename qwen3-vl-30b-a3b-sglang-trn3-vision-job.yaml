@@ -441,6 +441,10 @@ spec:
             # or fewer): 13-stream step 11.07 -> 10.49 ms, chat 194 -> 226 tok/s a stream, tool calls 164 -> 171; fp32 sum
             # order only (teacher-forced 0.9644 vs 0.9649 over 8 runs each).
             # - {name: QWEN3_VL_LOWC_C2FIRST, value: "1"}
+            # The verify sampler's shard scores and first maximum in one NKI kernel, and the pool filter and draw in
+            # another (sglang-neuron vision d2746a3, default off): 39-row verify sampler 939 -> 572 us, 13-stream step -3.4%
+            # chat / -3.2% tool calls, 1 and 6 streams -2..3%; 0 token differences over 10,452 rows greedy and sampled.
+            # - {name: SGLANG_NEURON_SAMPLER_FUSED, value: "1"}
             # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
             # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
             # which now also apply to the wide layout): decode mask iota made first in the attention kernel, RoPE / position /
