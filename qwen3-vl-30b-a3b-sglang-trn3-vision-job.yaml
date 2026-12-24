@@ -430,8 +430,8 @@ spec:
             # after launch; a late write is caught on every rank and the step redone (sglang-neuron vision b5fe962,
             # default off): forced tool calls 13 streams 128 -> 162 tok/s a stream (+26%), 6 streams +32%, 1 stream
             # +35%; chat unchanged; 13/13 constrained identical, teacher-forced 4534/4696 on both, 0 wrong tokens.
-            # ON HOLD: the late-mask redo puts a draft token id in the seed-slot column; the decode then reads the
-            # draft carry slot out of bounds (eagle3.py:419) under load. Fix pending; keep off.
+            # Needs sglang-neuron vision 54c2f4d or later: before it, the late-mask redo read the draft carry slot
+            # out of bounds (eagle3.py:419) under load.
             # - {name: QWEN3_VL_SPEC_GRAMMAR_LATE_MASK, value: "1"}
             # The decode attention's input norm and QKV projection whole on each core of the LNC2 pair, with the vector
             # engine output store (sglang-neuron vision db468b5, both default off; uncomment both): chat at 13 streams
@@ -446,8 +446,7 @@ spec:
             # The verify sampler's shard scores and first maximum in one NKI kernel, and the pool filter and draw in
             # another (sglang-neuron vision d2746a3, default off): 39-row verify sampler 939 -> 572 us, 13-stream step -3.4%
             # chat / -3.2% tool calls, 1 and 6 streams -2..3%; 0 token differences over 10,452 rows greedy and sampled.
-            # NOT YET with SGLANG_NEURON_SAMPLER topk_topp and the device grammar: the split decode crashes on forced tool
-            # calls above 1 stream (NRT 1006, indirect memcopy out of bound); measured and gated with the greedy sampler only.
+            # With late mask, needs sglang-neuron vision 54c2f4d or later (the crash was the late-mask redo, not this flag).
             # - {name: SGLANG_NEURON_SAMPLER_FUSED, value: "1"}
             # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
             # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
