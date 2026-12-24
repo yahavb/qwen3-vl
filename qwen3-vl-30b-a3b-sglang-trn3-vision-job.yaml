@@ -436,6 +436,11 @@ spec:
             # 182.0 -> 189.0 tok/s (+3.8%), step 9.57 -> 9.14 ms, teacher-forced equal.
             # - {name: QWEN3_VL_MOE_ATTN_QKV_NOSHARD, value: "1"}
             # - {name: QWEN3_VL_LOWC_OMS, value: "vector"}
+            # Above 32 decode rows (13 streams with 2 drafts = 39 rows) the experts picked by the second row chunk go first
+            # in slot order, so its pass runs 28 slots a core (sglang-neuron vision 1172fcd, default off; no-op at 32 rows
+            # or fewer): 13-stream step 11.07 -> 10.49 ms, chat 194 -> 226 tok/s a stream, tool calls 164 -> 171; fp32 sum
+            # order only (teacher-forced 0.9644 vs 0.9649 over 8 runs each).
+            # - {name: QWEN3_VL_LOWC_C2FIRST, value: "1"}
             # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
             # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
             # which now also apply to the wide layout): decode mask iota made first in the attention kernel, RoPE / position /
