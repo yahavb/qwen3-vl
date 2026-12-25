@@ -450,6 +450,9 @@ spec:
             # and is recommended (alone: 13 streams 10.03 -> 9.98 ms, 6 streams 8.60 -> 8.44 ms); C2BD costs ~0.0017 agreement, leave it off.
             # - {name: QWEN3_VL_LOWC_TRIM, value: "1"}
             # - {name: QWEN3_VL_LOWC_C2BD, value: "1"}   # not recommended
+            # Draft head as NKI kernels (sglang-neuron vision 4cccb62): 13-stream step 10.04 -> 9.93 ms, teacher-forced
+            # agreement 0.9634 -> 0.9673 (answers differ in wording). Needs its own compile cache.
+            # - {name: QWEN3_VL_SPEC_DRAFT_FUSE, value: "1"}
             # The verify sampler's shard scores and first maximum in one NKI kernel, and the pool filter and draw in
             # another (sglang-neuron vision d2746a3, default off): 39-row verify sampler 939 -> 572 us, 13-stream step -3.4%
             # chat / -3.2% tool calls, 1 and 6 streams -2..3%; 0 token differences over 10,452 rows greedy and sampled.
