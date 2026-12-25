@@ -20,6 +20,7 @@ p.add_argument("--model-dir", required=True)
 p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
 p.add_argument("--max-new-tokens", type=int, default=128)
 p.add_argument("--out", required=True)
+p.add_argument("--score-only", action="store_true", help="skip the greedy answer: only teacher-force --score-dump")
 p.add_argument("--score-dump", default="", help="a gate's --dump: teacher-force the server's answer through this model")
 args = p.parse_args()
 
@@ -63,26 +64,28 @@ else:
     inputs = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True,
                                            return_tensors="pt")
     print(f"REFERENCE prompt_tokens={inputs['input_ids'].shape[1]} image_grid_thw={inputs['image_grid_thw'].tolist()}")
-t = time.time()
-with torch.no_grad():
-    gen = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False, output_scores=True,
-                         return_dict_in_generate=True)
 prompt_len = inputs["input_ids"].shape[1]
-new = gen.sequences[0, prompt_len:]
-answer = processor.decode(new, skip_special_tokens=True)
-# top-1 minus top-2 logit of each generated token: how close each greedy choice was
-margins = []
-for scores in gen.scores:
-    top = scores[0].float().topk(2)
-    margins.append(float(top.values[0] - top.values[1]))
-print(f"REFERENCE generated {new.shape[0]} tokens in {time.time() - t:.0f}s")
-print(f"REFERENCE answer: {answer!r}")
-low = sorted(range(len(margins)), key=lambda i: margins[i])[:5]
-print("REFERENCE closest greedy choices (token index, token, margin): " + ", ".join(
-    f"{i} {processor.decode(new[i:i + 1])!r} {margins[i]:.3f}" for i in low))
-result = {"answer": answer, "token_ids": new.tolist(), "margins": margins, "prompt_tokens": int(prompt_len),
-          "dtype": args.dtype, "image_sha256": vision_prompt.image_sha256(),
+result = {"answer": None, "token_ids": [], "margins": [], "prompt_tokens": int(prompt_len), "dtype": args.dtype,
+          "image_sha256": vision_prompt.image_sha256(),
           "video_sha256": vision_prompt.video_sha256() if vision_prompt.VIDEO else None}
+if not args.score_only:
+    t = time.time()
+    with torch.no_grad():
+        gen = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False, output_scores=True,
+                             return_dict_in_generate=True)
+    new = gen.sequences[0, prompt_len:]
+    answer = processor.decode(new, skip_special_tokens=True)
+    # top-1 minus top-2 logit of each generated token: how close each greedy choice was
+    margins = []
+    for scores in gen.scores:
+        top = scores[0].float().topk(2)
+        margins.append(float(top.values[0] - top.values[1]))
+    print(f"REFERENCE generated {new.shape[0]} tokens in {time.time() - t:.0f}s")
+    print(f"REFERENCE answer: {answer!r}")
+    low = sorted(range(len(margins)), key=lambda i: margins[i])[:5]
+    print("REFERENCE closest greedy choices (token index, token, margin): " + ", ".join(
+        f"{i} {processor.decode(new[i:i + 1])!r} {margins[i]:.3f}" for i in low))
+    result.update(answer=answer, token_ids=new.tolist(), margins=margins)
 
 if args.score_dump and os.path.exists(args.score_dump):
     # teacher-force the server's answer: at each of its tokens, this model's top-1 and margin there

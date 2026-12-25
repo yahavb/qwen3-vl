@@ -46,10 +46,10 @@ spec:
               KEY=$( (sha256sum "media/${VISION_IMAGE:-cat_832x480.png}"; [ -n "${VISION_VIDEO:-}" ] && sha256sum "media/$VISION_VIDEO"; [ -n "${VISION_SERVED_SIZE:-}" ] && echo "$VISION_SERVED_SIZE"; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12)
               for DT in $REF_DTYPES; do
                 echo "════════ CPU REFERENCE $DT ════════"
-                OUT=/cache/reference/vision_${DT}_${GATE_TOKENS}_${KEY}_$(basename "${DUMP:-none}" .json).json
+                OUT=/cache/reference/vision_${DT}_${GATE_TOKENS}_${KEY}_$(basename "${DUMP:-none}" .json)${REF_ARGS:+_score}.json
                 [ -s "$OUT" ] && echo "REFERENCE cached: $OUT" || \
                   python3 scripts/qwen3_vl_hf_reference.py --model-dir "$MODEL_DIR" --dtype "$DT" \
-                    --max-new-tokens "$GATE_TOKENS" --out "$OUT" ${DUMP:+--score-dump "$DUMP"} || echo "REFERENCE FAILED"
+                    --max-new-tokens "$GATE_TOKENS" --out "$OUT" ${DUMP:+--score-dump "$DUMP"} ${REF_ARGS:-} || echo "REFERENCE FAILED"
                 [ -s "$OUT" ] && python3 -c "import json; r=json.load(open('$OUT')); print('REFERENCE answer:', repr(r['answer'])); s=r.get('score'); print('SCORE', s and {k: s[k] for k in ('tokens', 'agree', 'ce', 'disagreements')})"
                 [ -s "$OUT" ] && [ -n "$DUMP" ] && python3 scripts/sglang_vision_client.py compare --dump "$DUMP" --reference "$OUT" || true
               done
@@ -75,6 +75,8 @@ spec:
             - {name: GATE_DUMP, value: "gate_latest_mgvideo_video.json"}
             - {name: VISION_VIDEO, value: "cat_sunglasses_12f_352x208.mp4"}
             - {name: TOWER_DUMP, value: "video_rows_mgvideo.pt"}
+            # --score-only: teacher-force the server's answer without the greedy CPU answer (an hour on a busy node)
+            - {name: REF_ARGS, value: "--score-only"}
             - {name: GATE_TOKENS, value: "128"}
             # the gate image in media/ and the server's resize (WxH), as in the serving job
             - {name: VISION_IMAGE, value: ""}
