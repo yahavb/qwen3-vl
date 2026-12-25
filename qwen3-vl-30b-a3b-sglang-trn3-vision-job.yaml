@@ -444,9 +444,10 @@ spec:
             # order only (teacher-forced 0.9644 vs 0.9649 over 8 runs each).
             # - {name: QWEN3_VL_LOWC_C2FIRST, value: "1"}
             # Expert layer at 39 rows (sglang-neuron vision 8e29419): TRIM is exact; C2BD changes sum order only.
-            # Together 13-stream step 9.96 -> 9.71 ms. C2BD still needs more teacher-forced runs.
+            # Together 13-stream step 9.96 -> 9.71 ms. TRIM alone passes the teacher-forced gate (0.9675 vs 0.9669)
+            # and is recommended; C2BD costs ~0.0017 agreement (pooled p 0.06), so leave it off.
             # - {name: QWEN3_VL_LOWC_TRIM, value: "1"}
-            # - {name: QWEN3_VL_LOWC_C2BD, value: "1"}
+            # - {name: QWEN3_VL_LOWC_C2BD, value: "1"}   # not recommended
             # The verify sampler's shard scores and first maximum in one NKI kernel, and the pool filter and draw in
             # another (sglang-neuron vision d2746a3, default off): 39-row verify sampler 939 -> 572 us, 13-stream step -3.4%
             # chat / -3.2% tool calls, 1 and 6 streams -2..3%; 0 token differences over 10,452 rows greedy and sampled.
