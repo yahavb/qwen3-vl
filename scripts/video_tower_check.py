@@ -17,6 +17,9 @@ p = argparse.ArgumentParser()
 p.add_argument("--model-dir", required=True)
 p.add_argument("--dump", required=True)
 p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"])
+p.add_argument("--calibrate", action="store_true",
+               help="with --dtype float32: also HF's tower in bf16 (the rounding scale) and HF's tower with one "
+                    "attention segment over the whole clip (what a missing group mask gives), each against fp32")
 args = p.parse_args()
 
 from transformers import Qwen3VLMoeForConditionalGeneration  # noqa: E402
@@ -42,10 +45,11 @@ def run(thw):
     return torch.cat([emb.float()] + [x.float() for x in deep], dim=-1)
 
 
-def compare(label, ref):
+def compare(label, ref, got=None):
+    got = rows if got is None else got
     width = ref.shape[1] // 4
     for b, name in enumerate(["merged", "deepstack 0", "deepstack 1", "deepstack 2"]):
-        a, r = rows[:, b * width:(b + 1) * width], ref[:, b * width:(b + 1) * width]
+        a, r = got[:, b * width:(b + 1) * width], ref[:, b * width:(b + 1) * width]
         rel = float((a - r).pow(2).mean().sqrt() / r.pow(2).mean().sqrt())
         cos = torch.nn.functional.cosine_similarity(a, r, dim=-1)
         print(f"TOWER {label} {name}: rel RMS {rel:.4f}, row cosine min {float(cos.min()):.4f} median "
@@ -55,3 +59,19 @@ def compare(label, ref):
 ref = run([list(grid)])
 print(f"TOWER HF tower ({args.dtype}, per-group segments) output {tuple(ref.shape)}")
 compare("server vs HF", ref)
+if args.calibrate:
+    import copy
+
+    from transformers.models.qwen3_vl import modeling_qwen3_vl as hf
+
+    full = visual
+    visual = copy.deepcopy(full).to(torch.bfloat16)
+    dtype = torch.bfloat16
+    compare("HF bf16 vs HF fp32", ref, run([list(grid)]))
+    visual, dtype = full, torch.float32
+    seqlens = hf.get_vision_attention_seqlens
+    hf.get_vision_attention_seqlens = lambda g, c, kwargs=None: seqlens(g, c, merge_temporal=True, kwargs=kwargs)
+    try:
+        compare("HF one segment vs HF fp32", ref, run([list(grid)]))
+    finally:
+        hf.get_vision_attention_seqlens = seqlens
