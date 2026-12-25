@@ -397,8 +397,9 @@ spec:
             #   huggingface-cli download AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 --local-dir /cache/hf_eagle3
             # then add "--speculative-algorithm NEURON_EAGLE3" to EXTRA_SERVER_ARGS (overlap schedule stays on) and uncomment:
             # - {name: QWEN3_VL_SPEC_EAGLE3, value: "/cache/hf_eagle3"}
-            # With EAGLE-3 K=2 set LONG_DECODE_BS to "1 8 13": the default "1 2 3 4 6 7 13" (and "1 6 13") stops in decode
-            # warmup at a later 32k graph once a 6-row graph is in the set (sequencer bad opcode, NRT 1004; q3vl-ladder).
+            # With EAGLE-3 K=2 and small decode buckets at 32k (the default "1 2 3 4 6 7 13") also set
+            # QWEN3_VL_LOWC_SKIPQ=p (sglang-neuron vision 0ac550d, exact): without it decode warmup can stop at a 32k graph
+            # (sequencer bad opcode, NRT 1004) when skipped expert weight loads sit on the Sync DMA queue. Or use "1 8 13".
             # draft tokens a step (2) at every decode bucket: QWEN3_VL_SPEC_K_ROWS 0 (the plugin default). With the split
             # serving early bind below, 2 drafts beat 1 at 13 streams too (sglang-neuron vision b512cf8): chat 1.69 -> 2.15
             # tokens a step, step 9.14 -> 11.08 ms, 185.0 -> 193.8 tok/s a stream; tool calls 130.3 -> 133.1; 13/13
