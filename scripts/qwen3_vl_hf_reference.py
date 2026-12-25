@@ -28,17 +28,41 @@ from transformers import AutoProcessor, Qwen3VLMoeForConditionalGeneration  # no
 
 torch.set_num_threads(os.cpu_count() or 1)
 dtype = getattr(torch, args.dtype)
-print(f"REFERENCE image {vision_prompt.IMAGE} sha256={vision_prompt.image_sha256()} served_size={os.environ.get('VISION_SERVED_SIZE', '-')} dtype={args.dtype} threads={torch.get_num_threads()}")
+if vision_prompt.VIDEO:
+    print(f"REFERENCE video {vision_prompt.VIDEO} sha256={vision_prompt.video_sha256()} dtype={args.dtype} threads={torch.get_num_threads()}")
+else:
+    print(f"REFERENCE image {vision_prompt.IMAGE} sha256={vision_prompt.image_sha256()} served_size={os.environ.get('VISION_SERVED_SIZE', '-')} dtype={args.dtype} threads={torch.get_num_threads()}")
 processor = AutoProcessor.from_pretrained(args.model_dir)
 t = time.time()
 model = Qwen3VLMoeForConditionalGeneration.from_pretrained(args.model_dir, dtype=dtype).eval()
 print(f"REFERENCE loaded in {time.time() - t:.0f}s")
-image = vision_prompt.served_image()
-messages = [{"role": "user", "content": [{"type": "image", "image": image},
-                                         {"type": "text", "text": vision_prompt.text()}]}]
-inputs = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True,
-                                       return_tensors="pt")
-print(f"REFERENCE prompt_tokens={inputs['input_ids'].shape[1]} image_grid_thw={inputs['image_grid_thw'].tolist()}")
+if vision_prompt.VIDEO:
+    # the server's path: every frame decoded by PyAV (as sglang-neuron's qwen3_vl_video), the chat template's video
+    # placeholder, and the HF processor with the frames' metadata (fps, indices: the prompt's timestamps), no sampling
+    import hashlib
+
+    import numpy as np
+
+    frames, fps = vision_prompt.decode_video_frames(vision_prompt.video_bytes())
+    print(f"REFERENCE video frames {frames.shape} fps {fps} sha256 of the RGB frames "
+          f"{hashlib.sha256(np.ascontiguousarray(frames).tobytes()).hexdigest()}")
+    n = frames.shape[0]
+    metadata = {"fps": fps, "duration": n / fps, "total_num_frames": n,
+                "frames_indices": np.arange(n, dtype=np.int64), "video_backend": "pyav"}
+    messages = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": vision_prompt.text()}]}]
+    chat = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+    inputs = processor(text=[chat], videos=[torch.from_numpy(frames).permute(0, 3, 1, 2)], video_metadata=[metadata],
+                       do_sample_frames=False, return_tensors="pt")
+    pv = inputs["pixel_values_videos"].to(torch.float32).contiguous()
+    print(f"REFERENCE prompt_tokens={inputs['input_ids'].shape[1]} video_grid_thw={inputs['video_grid_thw'].tolist()} "
+          f"sha256 of the fp32 patches {hashlib.sha256(pv.numpy().tobytes()).hexdigest()}")
+else:
+    image = vision_prompt.served_image()
+    messages = [{"role": "user", "content": [{"type": "image", "image": image},
+                                             {"type": "text", "text": vision_prompt.text()}]}]
+    inputs = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True,
+                                           return_tensors="pt")
+    print(f"REFERENCE prompt_tokens={inputs['input_ids'].shape[1]} image_grid_thw={inputs['image_grid_thw'].tolist()}")
 t = time.time()
 with torch.no_grad():
     gen = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False, output_scores=True,
@@ -57,7 +81,8 @@ low = sorted(range(len(margins)), key=lambda i: margins[i])[:5]
 print("REFERENCE closest greedy choices (token index, token, margin): " + ", ".join(
     f"{i} {processor.decode(new[i:i + 1])!r} {margins[i]:.3f}" for i in low))
 result = {"answer": answer, "token_ids": new.tolist(), "margins": margins, "prompt_tokens": int(prompt_len),
-          "dtype": args.dtype, "image_sha256": vision_prompt.image_sha256()}
+          "dtype": args.dtype, "image_sha256": vision_prompt.image_sha256(),
+          "video_sha256": vision_prompt.video_sha256() if vision_prompt.VIDEO else None}
 
 if args.score_dump and os.path.exists(args.score_dump):
     # teacher-force the server's answer: at each of its tokens, this model's top-1 and margin there

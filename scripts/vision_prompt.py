@@ -5,7 +5,12 @@ prompt to about 1.2k tokens.
 VISION_IMAGE=<file in media/ or a path> picks another image (e.g. cat_512x295.jpg, the 512-px JPEG of the traffic
 profile); its data URL carries its own type (PNG or JPEG). VISION_SERVED_SIZE=WxH is the size the server resizes every
 image to (the vision graph's grid x 16 px, QWEN3_VL_VISION_GRID): served_image() resizes the same way (PIL bicubic), so
-the CPU reference sees the pixels the server's tower sees."""
+the CPU reference sees the pixels the server's tower sees.
+
+VISION_VIDEO=<file in media/ or a path> switches the gate and benchmarks to video input: that mp4 (default clip
+cat_sunglasses_12f_352x208.mp4: 12 frames, 16 fps, 352x208, the shape lbw-web's /api/describe sends) as a video_url
+data URL, and the video question (VIDEO_QUESTION) instead of the image prompt. The server decodes it with PyAV
+(sglang-neuron sglang_patches/qwen3_vl_video.py) and so does the CPU reference (decode_video_frames, the same calls)."""
 import base64
 import hashlib
 import os
@@ -23,6 +28,71 @@ CONTEXT = " ".join([
     "that are not visible in the photo, and do not mention the camera or the photographer.",
 ] * 12)
 QUESTION = "Write the review for this photo."
+
+_VIDEO = os.environ.get("VISION_VIDEO", "")
+VIDEO = (_VIDEO if os.path.isabs(_VIDEO) else os.path.join(_MEDIA, _VIDEO)) if _VIDEO else ""
+VIDEO_QUESTION = ("Describe this video clip in detail: the animal, what it wears, the background, the light, and any "
+                  "motion between the frames.")
+
+
+def video_bytes() -> bytes:
+    with open(VIDEO, "rb") as f:
+        return f.read()
+
+
+def video_sha256() -> str:
+    return hashlib.sha256(video_bytes()).hexdigest()
+
+
+def video_data_url(data: bytes = None) -> str:
+    return "data:video/mp4;base64," + base64.b64encode(video_bytes() if data is None else data).decode()
+
+
+def decode_video_frames(data: bytes):
+    """``(frames [T, H, W, 3] uint8, average fps)`` by PyAV, the calls sglang-neuron's qwen3_vl_video.decode_frames
+    makes."""
+    import io
+
+    import av
+    import numpy as np
+
+    with av.open(io.BytesIO(data)) as container:
+        stream = container.streams.video[0]
+        fps = float(stream.average_rate) if stream.average_rate else 0.0
+        frames = [frame.to_ndarray(format="rgb24") for frame in container.decode(stream)]
+    return np.stack(frames), fps
+
+
+_variants = {}
+
+
+def video_variant_data_url(k: int) -> str:
+    """The clip with the top-left 16x16 block of its first frame set from ``k``, re-encoded (H.264, PyAV): other
+    decoded pixels, so no server cache (the plugin's tower rows, the prefix cache) holds it."""
+    if k in _variants:
+        return _variants[k]
+    import io
+
+    import av
+
+    if "clip" not in _variants:
+        _variants["clip"] = decode_video_frames(video_bytes())
+    frames, fps = _variants["clip"]
+    frames = frames.copy()
+    frames[0, :16, :16] = (k % 256, (k // 256) % 256, (k // 65536) % 256)
+    buf = io.BytesIO()
+    with av.open(buf, "w", format="mp4") as out:
+        from fractions import Fraction
+
+        stream = out.add_stream("libx264", rate=Fraction(fps).limit_denominator(1000))
+        stream.width, stream.height, stream.pix_fmt = frames.shape[2], frames.shape[1], "yuv420p"
+        for f in frames:
+            for packet in stream.encode(av.VideoFrame.from_ndarray(f, format="rgb24")):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    _variants[k] = video_data_url(buf.getvalue())
+    return _variants[k]
 
 
 def image_bytes() -> bytes:
@@ -73,4 +143,6 @@ def variant_data_url(k: int) -> str:
 
 
 def text() -> str:
+    if VIDEO:
+        return VIDEO_QUESTION
     return CONTEXT + "\n\n" + QUESTION

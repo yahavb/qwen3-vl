@@ -43,6 +43,7 @@ args = p.parse_args()
 
 
 _NONCE = itertools.count()
+_VIDEO_NONCE = itertools.count()
 
 
 def messages(with_image=True, cold=False, pad_words=0):
@@ -51,7 +52,11 @@ def messages(with_image=True, cold=False, pad_words=0):
     padded to an image request's token count)."""
     text = vision_prompt.text() if not pad_words else ("word " * pad_words) + vision_prompt.text()
     content = [{"type": "text", "text": text}]
-    if with_image:
+    if with_image and vision_prompt.VIDEO:
+        # VISION_VIDEO: the clip as a video_url (cold: a re-encoded variant with other pixels)
+        url = vision_prompt.video_variant_data_url(next(_VIDEO_NONCE)) if cold else vision_prompt.video_data_url()
+        content.insert(0, {"type": "video_url", "video_url": {"url": url}})
+    elif with_image:
         url = vision_prompt.variant_data_url(next(_NONCE)) if cold else vision_prompt.image_data_url()
         content.insert(0, {"type": "image_url", "image_url": {"url": url}})
     out = [{"role": "user", "content": content}]
@@ -109,7 +114,10 @@ def gate():
     """--runs cold runs, the prefix cache flushed before each, so each run is the same computation: identical answers
     are the determinism check. Then one run on the cached prefix, a different computation (its last tokens prefill in
     a smaller chunk), whose agreement with the cold answer is reported and not gated: it may differ at a near-tie."""
-    print(f"IMAGE {vision_prompt.IMAGE} sha256={vision_prompt.image_sha256()}")
+    if vision_prompt.VIDEO:
+        print(f"VIDEO {vision_prompt.VIDEO} sha256={vision_prompt.video_sha256()}")
+    else:
+        print(f"IMAGE {vision_prompt.IMAGE} sha256={vision_prompt.image_sha256()}")
     runs = []
     for i in range(args.runs):
         flush_cache()
@@ -170,7 +178,11 @@ def bench():
     max_tokens = args.max_tokens or 256
     with_image = not args.text_only
     cold = not args.warm
-    kind = ("image" if with_image else "text-only") + ("" if cold else " (prefix-cached)")
+    kind = (("video" if vision_prompt.VIDEO else "image") if with_image else "text-only") + (
+        "" if cold else " (prefix-cached)")
+    if with_image and cold and vision_prompt.VIDEO:
+        for k in range(sum(args.concurrency) * args.requests + 2):
+            vision_prompt.video_variant_data_url(k)  # the re-encodes before the clock starts
     ask(16, with_image, cold=cold, pad_words=args.pad_words)  # warm the path once
     for c in args.concurrency:
         results, lock = [], threading.Lock()

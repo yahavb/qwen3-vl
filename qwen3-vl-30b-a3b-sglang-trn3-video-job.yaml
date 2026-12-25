@@ -1,0 +1,561 @@
+# Qwen3-VL-30B-A3B-Instruct on SGLang (sglang-neuron plugin) WITH VIDEO INPUT, trn3, 16 cores (TP16, LNC2).
+# Plugin branch `video` (yahavb/sglang-neuron, QWEN3_VL_VIDEO=1): next to the image graphs, a second vision-tower graph
+# for one video grid (the clip lbw-web's /api/describe sends: 12 frames, 16 fps, 352x208 -> 6 x 12 x 22 patches, 396
+# tokens in 6 groups of 66), its patches attending within their temporal group; the prefill splices one token run per
+# group and rotates by SGLang's video M-RoPE positions (timestamp tokens between the groups).
+# Flow: the vision job's (scripts/sglang_vision_client.py), first with VISION_VIDEO (video gate, 3 cold runs, dump on the
+# node cache), then the image gate unchanged, then the benches: video C=$BENCH_C, image C=$BENCH_C, text-only C=1.
+# The CPU reference for the video gate: qwen3-vl-30b-a3b-video-reference-job.yaml (no Neuron devices).
+#
+#   kubectl delete job mg-video-serve --ignore-not-found
+#   kubectl apply -f qwen3-vl-30b-a3b-sglang-trn3-video-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mg-video-serve
+  namespace: default
+  labels: {owner: yahavb-mg-loop}
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: mg-video-serve
+        owner: yahavb-mg-loop
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-type: trn3-dev1
+        kubernetes.io/hostname: ip-192-168-192-9.us-east-2.compute.internal
+      tolerations:
+        # the node is cordoned by the consolidator while it is empty
+        - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}
+      resourceClaims:
+        - name: neuron
+          resourceClaimTemplateName: l-lnc2
+      initContainers:
+        - name: neuron-healthcheck
+          image: public.ecr.aws/neuron/neuron-observer:0.2.0
+          command: ["sh", "-c"]
+          args:
+            - |
+              ls /dev/neuron*
+              neuron-observer health-check --test matmul
+          env:
+            - name: NEURON_RT_ALLOW_LEGACY_NEFF
+              value: "1"
+          resources:
+            claims:
+              - name: neuron
+      containers:
+        - name: sglang
+          image: public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/bash
+            - "-ec"
+            - |
+              set -euo pipefail
+              JOB_T0=$(date +%s); export STEP_TIMES=/tmp/step_times.tsv; : > "$STEP_TIMES"
+              t_mark() {
+                local now; now=$(date +%s)
+                [ -n "${T_NAME:-}" ] && printf '%s\t%s\n' "$((now - T_START))" "$T_NAME" >> "$STEP_TIMES"
+                T_NAME="$1"; T_START=$now
+              }
+              t_mark "git clone"
+              cd /tmp && git clone -q -b "$BRANCH" "$REPO_URL" repo && cd repo
+              GIT_SHA=$(git rev-parse HEAD)
+              echo "PROVENANCE repo: $REPO_URL branch $BRANCH commit $GIT_SHA — $(git log -1 --pretty=%s)"
+
+              t_mark "clone + install sglang-neuron branch"
+              git clone -q -b "$PLUGIN_BRANCH" "$PLUGIN_REPO" /tmp/sglang-neuron
+              [ -n "${PLUGIN_REF:-}" ] && git -C /tmp/sglang-neuron checkout -q "$PLUGIN_REF"
+              echo "PROVENANCE sglang-neuron: $PLUGIN_REPO branch $PLUGIN_BRANCH commit $(git -C /tmp/sglang-neuron rev-parse HEAD) — $(git -C /tmp/sglang-neuron log -1 --pretty=%s)"
+              python3 -c 'import importlib.metadata as m; print("PROVENANCE before:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "neuronx-cc", "transformers")})' || true
+              # the plugin's code only: the image's SGLang, torch and Neuron SDK stay as shipped
+              # one compile cache per plugin commit: the plugin refuses a cache built from other NKI kernel sources
+              PLUGIN_SHA=$(git -C /tmp/sglang-neuron rev-parse --short HEAD)
+              # CACHE_TAG: reuse another plugin commit's cache; the plugin itself refuses it if any kernel source (any file a
+              # kernel's imports reach, general_plugin.py included) differs (backend/compile_cache.py)
+              CACHE_SHA=${CACHE_TAG:-$PLUGIN_SHA}
+              export TORCH_NEURONX_NEFF_CACHE_DIR=/cache/sglang/$CACHE_SHA/neff TORCH_NEURONX_HLO_CACHE_DIR=/cache/sglang/$CACHE_SHA/hlo \
+                NKI_COMPILE_CACHE_URL=/cache/sglang/$CACHE_SHA/nki
+              echo "PROVENANCE compile cache: /cache/sglang/$CACHE_SHA (plugin $PLUGIN_SHA)"
+              python3 -m pip uninstall -y -q sglang-neuron 2>&1 | tail -2 || true
+              python3 -m pip install -q --no-deps --no-build-isolation -e /tmp/sglang-neuron 2>&1 | tail -3
+              # EXTRA_PIP: optional extra wheels for an experiment (e.g. pyspng for QWEN3_VL_FAST_PNG)
+              [ -n "${EXTRA_PIP:-}" ] && python3 -m pip install -q $EXTRA_PIP 2>&1 | tail -2 || true
+              python3 -c 'import importlib.metadata as m, sglang_neuron; print("PROVENANCE after:", {p: m.version(p) for p in ("sglang", "sglang-neuron", "torch", "transformers")}, "| sglang_neuron at", sglang_neuron.__path__[0])'
+              python3 -c 'from sglang_neuron.models.catalog import MODELS; print("PROVENANCE catalog:", MODELS["Qwen3VLMoeForConditionalGeneration"].package)'
+
+              t_mark "model download"
+              MODEL_DIR=$(python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL_ID'))")
+              echo "MODEL_DIR=$MODEL_DIR"
+
+              t_mark "sglang serve: load + compile + warmup"
+              echo "════════ SGLANG SERVE (TP=$TP_DEGREE EP=$EP_DEGREE, image input) ════════"
+              # a server above 4k context: decode graphs of 1, 6 and 13 rows over 2048, 4096 and the whole context only
+              # (the 6-row graph: 6 streams 109.5 -> 132.0 a stream, moderation 423 -> 390 ms at 6, same answers;
+              # the 3-row graph: 3 streams 140.1 -> 170.5 a stream, moderation 269 -> 247 ms at 3, same answers.
+              # A 9-row graph next to the 13-row one crashes warmup)
+              # (LONG_DECODE_BS, LONG_DECODE_LADDER; empty LONG_DECODE_BS keeps the plugin's ladder). 32k, staggered
+              # traffic: 1 stream 263.4 -> 296.9 tok/s, moderation 127 -> 117 ms, 6 streams 99 -> 109.5, 13 streams
+              # 72.3 -> 98.5 a stream. Gate: the 4k-context server's answer; CPU fp32 57/61, CE 0.256 (baseline
+              # 45/48, CE 0.243; both first differ from CPU fp32 at the same word). More short-context decode graphs
+              # crash the 32k server (docs/TRAFFIC_LOOP.md in sglang-neuron)
+              DECODE_ARGS=""
+              if [ "$CONTEXT_LENGTH" -gt 4096 ] && [ -n "${LONG_DECODE_BS:-}" ]; then
+                DECODE_ARGS="--cuda-graph-bs-decode $LONG_DECODE_BS"
+                export SGLANG_NEURON_DECODE_CONTEXT_LADDER="${SGLANG_NEURON_DECODE_CONTEXT_LADDER:-$LONG_DECODE_LADDER}"
+                echo "decode graphs: $DECODE_ARGS, contexts below the whole one: $SGLANG_NEURON_DECODE_CONTEXT_LADDER"
+              fi
+              python3 -m sglang.launch_server --model-path "$MODEL_DIR" --served-model-name "$SERVED_NAME" \
+                --host 127.0.0.1 --port 30000 \
+                --tp-size "$TP_DEGREE" --ep-size "$EP_DEGREE" --context-length "$CONTEXT_LENGTH" \
+                --chunked-prefill-size "$CHUNK" --max-running-requests "$MAX_RUNNING" \
+                --max-total-tokens "$MAX_TOTAL_TOKENS" --mem-fraction-static "$MEM_FRACTION" \
+                $DECODE_ARGS ${EXTRA_SERVER_ARGS:-} > >(tee /tmp/sglang_server.log) 2>&1 &
+              SERVER=$!
+              for _ in $(seq 1 720); do  # up to 2h for compile
+                curl -sf http://127.0.0.1:30000/health >/dev/null 2>&1 && break
+                kill -0 "$SERVER" 2>/dev/null || { sleep 5; echo "SERVER EXITED — first traceback / errors / tail:"; grep -n -m1 -A60 "Traceback" /tmp/sglang_server.log || true; grep -nE "ERROR|Error|refus" /tmp/sglang_server.log | head -40 || true; tail -40 /tmp/sglang_server.log; exit 1; }
+                sleep 10
+              done
+              curl -sf http://127.0.0.1:30000/health >/dev/null || { echo "SERVER NOT READY"; grep -nE "ERROR|Error" /tmp/sglang_server.log | head -60; exit 1; }
+              echo "server ready"
+
+              t_mark "client: video gate (greedy repeat)"
+              echo "════════ VIDEO GATE ════════"
+              VISION_VIDEO="$VIDEO_CLIP" python3 scripts/sglang_vision_client.py gate --url http://127.0.0.1:30000 \
+                --model "$SERVED_NAME" --max-tokens "$GATE_TOKENS" --runs 3 --dump /tmp/gate_video.json || echo "GATE CLIENT FAILED"
+              mkdir -p /cache/reference && cp /tmp/gate_video.json "/cache/reference/gate_${PLUGIN_SHA}${GATE_TAG}_video.json" && \
+                cp /tmp/gate_video.json "/cache/reference/gate_latest${GATE_TAG}_video.json" && echo "GATE dump: /cache/reference/gate_${PLUGIN_SHA}${GATE_TAG}_video.json"
+              grep -E "video tower: [0-9.]+ ms|Qwen3-VL video|video request" /tmp/sglang_server.log | grep -v "^.*TP[1-9]" | tail -8 || true
+              t_mark "client: image gate (greedy repeat)"
+              echo "════════ IMAGE GATE ════════"
+              python3 scripts/sglang_vision_client.py gate --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                --max-tokens "$GATE_TOKENS" --runs 3 --dump /tmp/gate_sglang.json || echo "GATE CLIENT FAILED"
+              cp /tmp/gate_sglang.json "/cache/reference/gate_${PLUGIN_SHA}${GATE_TAG}_image.json" && \
+                cp /tmp/gate_sglang.json "/cache/reference/gate_latest${GATE_TAG}_image.json" && echo "GATE dump: /cache/reference/gate_${PLUGIN_SHA}${GATE_TAG}_image.json"
+              # the image answer of the plugin before video (the vision branch's dumps on this node), when one is there
+              for prev in $IMAGE_GATE_BEFORE; do [ -s "/cache/reference/$prev" ] && python3 -c "import json,sys; a=json.load(open('/tmp/gate_sglang.json'))[0]['answer']; b=json.load(open(sys.argv[1]))[0]['answer']; print('IMAGE GATE vs', sys.argv[1], 'IDENTICAL' if a == b else 'DIFFERENT')" "/cache/reference/$prev"; done || true
+              if [ "${RUN_BENCH:-1}" = "1" ]; then
+                t_mark "bench: video C=$BENCH_C"
+                echo "════════ BENCH (video) ════════"
+                VISION_VIDEO="$VIDEO_CLIP" python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                  --concurrency $BENCH_C --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" || echo "BENCH FAILED"
+                t_mark "bench: image C=$BENCH_C"
+                echo "════════ BENCH (image) ════════"
+                python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                  --concurrency $BENCH_C --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" || echo "BENCH FAILED"
+                t_mark "bench: text-only C=1"
+                python3 scripts/sglang_vision_client.py bench --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                  --concurrency 1 --requests "$BENCH_REQUESTS" --max-tokens "$BENCH_TOKENS" --text-only --pad-words 390 \
+                  || echo "BENCH FAILED"
+              fi
+              # TRAFFIC_BENCH=1: the customer traffic profile, text-only streaming chat (1.2k in, 400 out) and moderation
+              # (500 in, 20 out) at each TRAFFIC_C level, closed loop (scripts/sglang_traffic_bench.py)
+              if [ "${TRAFFIC_BENCH:-0}" = "1" ]; then
+                t_mark "bench: traffic C=$TRAFFIC_C"
+                echo "════════ TRAFFIC BENCH ════════"
+                python3 scripts/sglang_traffic_bench.py --url http://127.0.0.1:30000 --model "$SERVED_NAME" \
+                  --tokenizer "$MODEL_DIR" --concurrency $TRAFFIC_C --rounds "$TRAFFIC_ROUNDS" ${TRAFFIC_ARGS:-} || echo "TRAFFIC FAILED"
+              fi
+              for kind in vision video; do
+                grep -E "TP0\] .*$kind tower: [0-9.]+ ms" /tmp/sglang_server.log | awk '{print $(NF-4)}' | sort -n | \
+                  awk -v k="$kind" '{a[NR]=$1} END {if (NR) print toupper(k) " tower calls=" NR " median_ms=" a[int((NR+1)/2)] " min_ms=" a[1] " max_ms=" a[NR]}' || true
+              done
+              [ "${KEEP_ALIVE_S:-0}" -gt 0 ] && { echo "KEEP ALIVE ${KEEP_ALIVE_S}s"; sleep "$KEEP_ALIVE_S"; } || true
+
+              kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true
+              if [ -n "${SGLANG_NEURON_HOST_TRACE:-}" ] && [ -s "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" ]; then
+                echo "════════ HOST TRACE (TP0: each prefill step and the median per operation) ════════"
+                python3 scripts/host_trace_summary.py "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" || true
+                mkdir -p /cache/reference && cp "$SGLANG_NEURON_HOST_TRACE/host_rank0.tsv" "/cache/reference/host_rank0_${PLUGIN_SHA}.tsv" || true
+              fi
+              if [ -n "${SGLANG_NEURON_PROFILE_RANKS:-}${SGLANG_NEURON_PROFILE_SERVE_RANKS:-}" ]; then
+                echo "════════ DEVICE PROFILE (one execution of each program, TP0) ════════"
+                # one object on the node cache, analyzed by a pod with no device (scripts/profile_programs.sh)
+                PTAR=/cache/profile/vision_${PLUGIN_SHA}_$(date +%Y%m%d%H%M%S).tar
+                mkdir -p /cache/profile && tar -cf "$PTAR" -C "${SGLANG_NEURON_PROFILE_DIR:-/tmp/neuron_profile}" . && \
+                  echo "PROFILE saved: $PTAR ($(wc -c < "$PTAR") bytes); ntff files: $(tar -tf "$PTAR" | grep -c '\.ntff$')"
+              fi
+              echo "════════ SERVER LOG (errors / tail) ════════"
+              grep -iE "error|traceback|exception" /tmp/sglang_server.log | head -20 || true
+              tail -20 /tmp/sglang_server.log
+              if [ "${RUN_REFERENCE:-1}" = "1" ]; then
+                t_mark "CPU reference (HF eager, $REF_DTYPE)"
+                echo "════════ CPU REFERENCE ════════"
+                REF=/cache/reference/vision_${REF_DTYPE}_${GATE_TOKENS}_$( (sha256sum "media/${VISION_IMAGE:-cat_832x480.png}"; [ -n "${VISION_SERVED_SIZE:-}" ] && echo "$VISION_SERVED_SIZE"; python3 -c 'import sys; sys.path.insert(0, "scripts"); import vision_prompt; print(vision_prompt.text())') | sha256sum | cut -c1-12).json
+                mkdir -p /cache/reference
+                [ -s "$REF" ] && echo "REFERENCE cached: $REF" || \
+                  python3 scripts/qwen3_vl_hf_reference.py --model-dir "$MODEL_DIR" --dtype "$REF_DTYPE" \
+                    --max-new-tokens "$GATE_TOKENS" --out "$REF" || echo "REFERENCE FAILED"
+                [ -s "$REF" ] && python3 scripts/sglang_vision_client.py compare --dump /tmp/gate_sglang.json --reference "$REF" || true
+              fi
+              t_mark ""
+              echo "════════ E2E TIMING ════════"
+              python3 scripts/print_step_times.py "$STEP_TIMES" "$(( $(date +%s) - JOB_T0 ))"
+              echo "════════ RUN DONE ($GIT_SHA) ════════"
+          securityContext:
+            capabilities:
+              add: ["SYS_NICE"]
+          resources:
+            claims:
+              - name: neuron
+            requests: {cpu: 22, memory: 200Gi, ephemeral-storage: 40Gi}
+            limits: {cpu: 44, memory: 300Gi, ephemeral-storage: 80Gi}
+          volumeMounts:
+            - {name: node-cache, mountPath: /cache}
+            - {name: dshm, mountPath: /dev/shm}
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: SGLANG_PLATFORM, value: "neuron"}
+            - {name: NEURON_SKIP_EFA_AFFINITY, value: "1"}
+            - {name: NEURON_LOGICAL_NC_CONFIG, value: "2"}
+            # weights and compile caches on the node's disk: a rerun on the same node skips download and compile
+            - {name: HF_HOME, value: "/cache/hf"}
+            - {name: TORCH_NEURONX_NEFF_CACHE_DIR, value: "/cache/sglang/neff"}
+            - {name: TORCH_NEURONX_HLO_CACHE_DIR, value: "/cache/sglang/hlo"}
+            - {name: NKI_COMPILE_CACHE_URL, value: "/cache/sglang/nki"}
+            - {name: REPO_URL, value: "https://github.com/yahavb/qwen3-vl.git"}
+            - {name: BRANCH, value: "mg-video"}
+            - {name: PLUGIN_REPO, value: "https://github.com/yahavb/sglang-neuron.git"}
+            - {name: PLUGIN_BRANCH, value: "video"}
+            - {name: PLUGIN_REF, value: ""}
+            # one cache for this branch's commits on the node (they change no kernel source; the plugin checks)
+            - {name: CACHE_TAG, value: "mg-video"}
+            - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
+            - {name: SERVED_NAME, value: "Qwen3-VL-30B-A3B"}
+            - {name: TP_DEGREE, value: "16"}
+            - {name: EP_DEGREE, value: "1"}
+            - {name: CONTEXT_LENGTH, value: "4096"}
+            - {name: CHUNK, value: "2048"}
+            # up to 13 streams (the target); each holds ~1.2k prompt + 256 output tokens
+            - {name: MAX_RUNNING, value: "13"}
+            - {name: MAX_TOTAL_TOKENS, value: "32768"}
+            - {name: MEM_FRACTION, value: "0.8"}
+            - {name: EXTRA_SERVER_ARGS, value: ""}
+            - {name: LONG_DECODE_BS, value: "1 2 3 4 6 7 13"}
+            - {name: LONG_DECODE_LADDER, value: "2048,4096"}
+            # decode experts in moe_tkg selective mode: each token reads its 8 experts, not all 128 (needs EP 1).
+            # trn2 TP4: 22.09 -> 83.44 tok/s, TTFT 0.176 -> 0.121 s, GSM8K-100 0.98
+            - {name: QWEN3_VL_MOE_SELECTIVE_DECODE, value: "1"}
+            # the decode's post-attention norm + router + routed experts in one moe_block_tkg call per layer
+            # trn2 TP4: 83.44 -> 110.89 tok/s, GSM8K-100 0.97
+            - {name: QWEN3_VL_MOE_FUSED_DECODE, value: "1"}
+            # decode batches of 8..16 tokens run moe_lowc_bf16 (each distinct expert loaded once for all tokens):
+            # trn3 TP16 13 streams 71.4 -> 95.8 tok/s a stream; batched gate answers score as the old path's (fp32 CPU)
+            - {name: QWEN3_VL_MOE_LOWC_DECODE, value: "1"}
+            # the lowc decode experts as float8_e4m3fn (gate/up and down): bf16 -> fp8 6 streams 132.0 -> 143.4, 7 streams
+            # 126.6 -> 137.6, 13 streams 98.6 -> 107.0 tok/s a stream (gate/up only: 141.2 / 133.0 / 102.9);
+            # teacher-forced on 417 CPU fp32 tokens over 5 prompts: 411/417 (bf16 411), CE 0.1696 (bf16 0.1678,
+            # paired 95% interval -0.0018..+0.0052, within noise)
+            - {name: QWEN3_VL_MOE_LOWC_FP8, value: "1"}
+            - {name: QWEN3_VL_MOE_LOWC_FP8_PART, value: "all"}
+            - {name: QWEN3_VL_MOE_FUSED_GATE_UP, value: "1"}
+            - {name: QWEN3_VL_MOE_DOWN_NOSWAP, value: "1"}
+            - {name: QWEN3_VL_MOE_BATCHED_EXPERTS, value: "1"}
+            - {name: QWEN3_VL_MOE_DOWN_LOAD_SCALAR, value: "1"}
+            - {name: QWEN3_VL_MOE_EAGER_AFFINITIES, value: "1"}
+            - {name: QWEN3_VL_MOE_ATTN_FUSED_NORM, value: "1"}
+            - {name: QWEN3_VL_MOE_GAMMA_BF16, value: "1"}
+            - {name: QWEN3_VL_MOE_ATTN_QKV_ICOL, value: "1"}
+            # the fused attention and MoE input norms load x with one strided DMA, not PE transposes (225.30 tok/s)
+            - {name: QWEN3_VL_MOE_NORM_DMA_LOAD, value: "1"}
+            # every third expert's weight loads on GpSimd (software DGE), a third issue queue (227.68 tok/s)
+            - {name: QWEN3_VL_MOE_LOAD_SPREAD, value: "1"}
+            # moe_lowc_bf16 from 1 decode token (not 8): 1 stream 225.7 -> 228.9 tok/s paired, gate pass
+            - {name: QWEN3_VL_MOE_LOWC_MIN_TOKENS, value: "1"}
+            # decode attention loads K with a gather + PE transpose, not the DMA transpose, for batches of at most n
+            # rows: n=1 gave 229.1 at 1 stream; n=7 on full fp8: 6 streams 143.4 / 143.4 -> 144.3 / 145.5, 1 / 7 / 13
+            # streams unchanged; 1-request gate token-identical, 6-request batch gate same split as n=1 (1/6, a comma)
+            - {name: QWEN3_VL_MOE_ATTN_PE_KT, value: "7"}
+            # even decode batches up to n split their rows across the two cores in attention_tkg (whole context per
+            # core, no softmax exchange): 6 streams 145.6 -> 150.0 / 149.6 / 149.8 over three runs, 1 / 7 / 13 unchanged;
+            # teacher-forced 411/417 CE 0.1703 (default 410/417 0.1699), 6-request batch gate same as the default
+            - {name: QWEN3_VL_MOE_ATTN_BSHARD, value: "6"}
+            # the lowc router reads bf16(x * gamma) so expert selection does not wait for the norm (rstd applied in the
+            # affinity exp): 6 streams 152.2 / 152.6 (default 149.6-151.6), 13 streams 108.2 / 108.0 (107.0-107.2);
+            # teacher-forced 411/417 CE 0.1687 (default 0.1703); 13-request batch gate 1/13 as the default
+            - {name: QWEN3_VL_LOWC_ROUTE_EARLY, value: "1"}
+            # attention QKV / O weight loads on hardware DMA queues: all three 226.6 -> 234.7 and 227.2 -> 235.3 tok/s
+            # (two paired runs, gate pass); 13 streams unchanged (100.05 vs 100.08 tok/s a stream)
+            - {name: QWEN3_VL_MOE_ATTN_HWDGE, value: "1"}
+            # prefill experts as whole experts per rank (8 a rank) on nkilib's hybrid kernel, which loops over filled
+            # blocks only. 2048-token image prefill 79 -> 77 ms device and the routing scatter gone (ef5e1c5): image first
+            # token 238 -> 121 ms, 13 streams 568 -> 758 tok/s; gate answer closer to fp32 (58/60 top-1 vs 66/71)
+            - {name: QWEN3_VL_MOE_EP_PREFILL, value: "1"}
+            # vision tower sequence-parallel (7cffade): image first token 130 -> 123 ms paired; 6/13 streams unchanged
+            # (505 / 753 tok/s); gate answer 60/61 top-1 against fp32 (was 58/60), CE 0.226 (was 0.205)
+            - {name: QWEN3_VL_VISION_SP, value: "1"}
+            # MoE prefill loads expert weights on the hardware DMA queues (bit-identical; 0.661 -> 0.527 ms a call)
+            - {name: SGLANG_NEURON_MOE_HYBRID_HWDGE, value: "1"}
+            # the prefill MoE's token-to-block mapping in one NKI kernel (byte-equal mapping; sglang-neuron vision 3cdb82c):
+            # first token at 1 stream chat / moderation / image, 4 controls 76.0-77.3 / 58.8-59.3 / 82.8-85.8 ms against
+            # 70.8-76.8 / 52.4-57.7 / 76.0-85.2 (traced pair: prefill 67.9 -> 64.0 / 52.3 -> 47.4 / 66.5 -> 61.9 ms); image,
+            # text and 13 forced tool calls identical; opt-in
+            # - {name: SGLANG_NEURON_MOE_BLOCK_MAP, value: "1"}
+            # prefill expert blocks as a pipelined loop, two 256-token blocks a trip, index loads on hardware DMA,
+            # gate/up stored contiguous per core (sglang-neuron vision, cbc44b2); kernel byte-equal. On BLOCK_MAP, 6+6
+            # servers, host-traced prefill chat 65.4 -> 61.3, moderation 49.3 -> 46.4, image 63.7 -> 60.3 ms (no overlap);
+            # first token 73.1 -> 68.5 / 55.0 -> 52.2 / 79.1 -> 75.3 ms; image, text, 13 forced tool calls and
+            # teacher-forced (417/418) identical; opt-in, all five together
+            # - {name: SGLANG_NEURON_MOE_HYBRID_B128, value: "3"}
+            # - {name: SGLANG_NEURON_MOE_B128_UNROLL2, value: "1"}
+            # - {name: SGLANG_NEURON_MOE_B128_NOBAR, value: "1"}
+            # - {name: SGLANG_NEURON_MOE_HYBRID_IDX_HWDGE, value: "2"}
+            # - {name: SGLANG_NEURON_MOE_HYBRID_GU_CONTIG, value: "1"}
+            # the segmented prefill attention kernel's fresh prefill outside its dynamic loops: one loop for every prior
+            # region, one normalize after it, the 512/1024-bucket K load as one DMA transpose (sglang-neuron vision,
+            # 2a97259); byte-equal for every prior length. Microbench one rank 205 -> 152 us a layer at 1024, 289 -> 244
+            # at 2048; on top of the expert block rework, traced prefill chat 58.7, moderation 43.8, image 57.5 ms
+            # (-2.6..-2.8); a partial-prior hit not slower (43.2 vs 43.4); gates and teacher-forced identical; opt-in
+            # - {name: SGLANG_NEURON_PREFILL_ATTN_FRESH, value: "1"}
+            # a 1536-token prefill graph under the 2048 chunk (sglang-neuron vision, 8883fa2): 1.2k chat and image
+            # prompts stop padding to 2048; first token chat -9 ms (75 -> 66), image -5 ms; teacher-forced fp32 gate inside
+            # the control's spread; opt-in
+            # - {name: SGLANG_NEURON_PREFILL_EXTRA_BUCKETS, value: "1536"}
+            # packed multi-request prefill: up to 4 prompts that arrive together share one prefill (sglang-neuron vision,
+            # 8883fa2): 13-request burst mean first token -23% text, -18% image; teacher-forced fp32 gate inside the
+            # control's spread; opt-in
+            # - {name: SGLANG_NEURON_PREFILL_PACK, value: "4"}
+            # - {name: SGLANG_NEURON_PREFILL_PACK_SEGMENT, value: "1536"}
+            # residual stream row-sharded in prefill (reduce-scatter/all-gather); same CPU-reference score as off.
+            # Both on, clean pair: image first token 130 -> 109 ms, text 89 -> 71 ms
+            - {name: QWEN3_VL_PREFILL_SP, value: "1"}
+            # one-token MoE decode kernel (~8 us a layer faster in the microbench; output rel-RMS 6.5e-8 vs the old kernel)
+            - {name: QWEN3_VL_MOE_LOWC_T1, value: "1"}
+            # decode steps go straight to the bound executor, skipping dynamo guards (64 shadow steps checked at bind)
+            - {name: SGLANG_NEURON_DECODE_DIRECT_SUBMIT, value: "1"}
+            # RoPE positions ride the step's single input upload. With the two above: 1 stream 233-236 -> 257 tok/s on two nodes, gate pass
+            - {name: QWEN3_VL_ROPE_ONE_UPLOAD, value: "1"}
+            # one-exchange attention combine for 1-stream decode: 259.4 vs 256.9 tok/s (two nodes), 13 streams unchanged, gate pass
+            - {name: QWEN3_VL_MOE_ATTN_ONEXCHG, value: "1"}
+            # attention block index tables built once a step on the host (exact): 1 stream 261.6 vs 259.4 / 259.5 (two nodes), 13 streams 100.4-102.4 vs 101.5-103.0, gate pass
+            - {name: QWEN3_VL_MOE_ATTN_BLKPRE, value: "1"}
+            # 1-token MoE kernel writes bf16 itself (no convert + core barrier before its all-reduce): 1 stream 267.3 vs 261.4 and 263.1 vs 257.0 (two nodes), 13 streams flat, gate pass
+            - {name: QWEN3_VL_MOE_T1_OUT_BF16, value: "1"}
+            # 1-token MoE kernel does the first residual add after the attention all-reduce (no add DMA + core barrier): 1 stream 270.6 vs 267.0 on full defaults, 266.7 vs 261.6 alone, 13 streams 102.6 vs 100.0, gate pass
+            - {name: QWEN3_VL_MOE_T1_RESID, value: "1"}
+            # LM head + greedy pick per core (batch <= 8, greedy, no top logprobs; same tokens): 1 stream 279.3 vs 273.0 same node, 279.6 on a second node; first token, 6 and 13 streams unchanged; gate pass
+            - {name: QWEN3_VL_LM_HEAD_GREEDY, value: "1"}
+            # Constrained decoding (forced tool calls, json_schema) on the device sampler, opt-in: uncomment both. The
+            # overlap schedule stays on (no --disable-overlap-schedule). Greedy answers token-identical to the host sampler
+            # on 13/13 constrained requests; forced tool calls 175.6 / 102.5 / 76.4 tok/s at 1 / 6 / 13 streams, first token
+            # 133-198 ms (host sampler 115 / 69 tok/s at 1 / 6). Tool arguments are checked against the schema only for
+            # tools sent with "strict": true. The flag turns QWEN3_VL_LM_HEAD_GREEDY's fused head off (sglang-neuron
+            # docs/TRAFFIC_LOOP.md, Customer asks). Test: scripts/sglang_grammar_bench.py check / bench.
+            # - {name: SGLANG_NEURON_DEVICE_GRAMMAR, value: "1"}
+            # - {name: SGLANG_NEURON_SAMPLER, value: "topk_topp"}
+            # forced tool calls' arguments may start with JSON whitespace (the model's own ' {"'; SGLang's grammar masked
+            # it): non-strict calls with bad arguments 21/42 and 19/42 -> 0/42 at 1 and 13 streams, strict calls valid
+            # either way but no longer token-identical, so opt-in; decode speed unchanged (sglang-neuron vision 1655321)
+            # - {name: SGLANG_NEURON_TOOL_ARGS_WS, value: "1"}
+            # and serve tool calls with the qwen parser: EXTRA_SERVER_ARGS "--tool-call-parser qwen" (above)
+            # On a split-serving decode server (--disaggregation-mode decode) also uncomment: the host ranks fill the grammar
+            # mask rows together (sglang-neuron vision c9b7da8). Forced tool calls at 13 streams greedy 93.1/93.5 vs 87.6-89.3,
+            # topk_topp 100.0/100.2 vs 89.1-90.5 tok/s; 1 stream -0.5%; constrained answers 13/13 identical.
+            # - {name: SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT, value: "1"}
+            # On a split-serving prefill server (--disaggregation-mode prefill) uncomment the line below, and start the
+            # balancer with --prefill-first-token: a streamed request's first token (plain text, or a forced tool call's
+            # id and name with QWEN3_VL_TOOL_NAME_EARLY) goes to the client from the prefill while the KV still moves
+            # (sglang-neuron vision 408d118). First token, same servers: chat 85-91 -> 76-78 ms at 1 stream, 89-97 ->
+            # 77-82 at 6/13; forced tool calls 97-98 / 106-108 / 109-112 -> 88-89 / 96-97 / 93-100 ms at 1 / 6 / 13;
+            # first argument, decode pace and moderation end to end unchanged; 13/13 constrained, image and text identical.
+            # - {name: SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN, value: "1"}
+            # Also on a split-serving prefill server, with the balancer's --local-max-tokens 32: a request of at most 32
+            # output tokens (moderation), sent while no prefill is outstanding, runs whole on the prefill with no KV
+            # hand-off (sglang-neuron vision b9aa05b, default off). Moderation alone 139-141 -> 130-131 ms, beside 12 chat
+            # streams 231-239 -> 132-133 ms; chat and tool calls unchanged; the prefill also compiles and holds the
+            # decode graphs; short-answer, image, text and 13/13 constrained answers identical.
+            # - {name: SGLANG_NEURON_PD_PREFILL_LOCAL, value: "1"}
+            # With it, the balancer's --local-max-outstanding 1 (sglang-neuron vision 4217a44, default 0 = above) also
+            # runs a short request on the prefill while one prefill is outstanding. Mixed customer replay: moderation
+            # p50 135 -> 134 ms, p90 273-291 -> 157-163 ms; chat decode +3-4%; image, text, 13/13 constrained identical.
+            # The scheduler hands incoming requests to its 16 ranks over shared memory instead of a gloo broadcast (a PD
+            # decode always does). Every loop iteration paid 0.22 ms for it, which kept the 1-stream greedy-tail step
+            # host-bound (sglang-neuron vision b86e7ba, default off). Normal server, same pod: moderation alone 120.1 /
+            # 120.4 -> 117.0 / 117.2 ms; beside 12 chat, chat 1 / 13 streams unchanged; image, text, 13/13 identical.
+            # On a split-serving prefill with SGLANG_NEURON_PD_PREFILL_LOCAL it matters more: moderation on the local
+            # path 128.7 / 126.5 -> 118.4 / 118.8 ms, beside 12 chat 127 / 128 -> 119 / 122 ms (with the poll below).
+            # - {name: SGLANG_NEURON_REQUEST_BROADCAST_SHM, value: "1"}
+            # On a split-serving prefill: its transfer worker polls the KV WRITEs every 100 us, not 1 ms (sglang-neuron
+            # vision f3e23a8, default 1000). KV send to decode pickup chat 7.95 -> 6.75 ms, moderation 5.05 -> 4.45;
+            # second token after the first -0.6 to -0.8 ms; chat and tool calls unchanged; gates identical.
+            # - {name: SGLANG_NEURON_NIXL_AWAIT_POLL_US, value: "100"}
+            # Above 16 decode rows (more than 16 streams on one decode server), the expert kernel keeps the fast layout
+            # (sglang-neuron vision bdf8fdb, default off): split serving 26 streams 53.5 -> 101.0 tok/s, 26-row step
+            # 18.66 -> 9.88 ms; 13 streams unchanged (13 rows byte-identical); image and text identical.
+            # - {name: QWEN3_VL_LOWC_WIDE, value: "1"}
+            # 2..16-row decode expert kernel: overflow tiles right after the first main tile, the layer's first residual
+            # add in the kernel, bf16 output (sglang-neuron vision 2ff94de, default off; uncomment all three; with
+            # QWEN3_VL_LOWC_WIDE since vision 901e69b, see the speculative verify stack below). Normal server, one pod, two pairs: 13 streams 100.6 / 100.4
+            # -> 105.3 / 105.0 tok/s (+4.6%, just under the +5% line), 13-row step 8.56 -> 8.22 ms, 6 streams +2..7%,
+            # 1 stream flat; image, text 4/4 and 13/13 constrained identical (one forced call's near-tie flips run to
+            # run in the control too).
+            # - {name: QWEN3_VL_LOWC_OVSTEP, value: "1"}
+            # - {name: QWEN3_VL_LOWC_RESID, value: "1"}
+            # - {name: QWEN3_VL_MOE_LOWC_OUT_BF16, value: "1"}
+            # EAGLE-3 speculative decode (sglang-neuron vision 681be4a, q3vl-spec-eagle3 2f85990; every flag off by default).
+            # Mixed customer replay, same pod, decode p50 per stream, plain -> speculative: greedy chat 87.0 -> 162.8, image
+            # 86.9 -> 162.1, tool calls 86.2 -> 125.0, moderation 92.9 -> 132.6 tok/s, chat end to end 4.70 -> 2.56 s; sampled
+            # chat 94.5 -> 162.4, image 94.4 -> 172.7, tool 91.6 -> 126.9, moderation 96.7 -> 123.5; 0 errors; first token
+            # unchanged (measured with SGLANG_NEURON_SAMPLER topk_topp and the device grammar on). Fetch the draft head (public)
+            # into its own new dir on the node cache, e.g.
+            #   huggingface-cli download AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 --local-dir /cache/hf_eagle3
+            # then add "--speculative-algorithm NEURON_EAGLE3" to EXTRA_SERVER_ARGS (overlap schedule stays on) and uncomment:
+            # - {name: QWEN3_VL_SPEC_EAGLE3, value: "/cache/hf_eagle3"}
+            # draft tokens a step (2) at every decode bucket: QWEN3_VL_SPEC_K_ROWS 0 (the plugin default). With the split
+            # serving early bind below, 2 drafts beat 1 at 13 streams too (sglang-neuron vision b512cf8): chat 1.69 -> 2.15
+            # tokens a step, step 9.14 -> 11.08 ms, 185.0 -> 193.8 tok/s a stream; tool calls 130.3 -> 133.1; 13/13
+            # constrained answers identical, teacher-forced 4534/4696 on both. The older cap was K_ROWS 8 with K_WIDE 1.
+            # - {name: QWEN3_VL_SPEC_K, value: "2"}
+            # - {name: QWEN3_VL_SPEC_K_ROWS, value: "0"}
+            # constrained rows (tool calls) draft too, under a per-position grammar mask; needs the device grammar
+            # (SGLANG_NEURON_DEVICE_GRAMMAR and SGLANG_NEURON_TOOL_ARGS_WS above). Default 1 when speculative decode is on;
+            # 0 verifies constrained rows with no drafts (forced tool calls 128 / 75 / 63 vs 211 / 110 / 76 tok/s at 1 / 6 / 13)
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_DRAFTS, value: "1"}
+            # Split serving with speculative decode (sglang-neuron vision e548aba, q3vl-spec-pd 48017a3; default off). Set the
+            # four QWEN3_VL_SPEC_* lines above and "--speculative-algorithm NEURON_EAGLE3" on BOTH the prefill and the decode
+            # server (the prefill sends the draft head's last-row features with the KV; the decode seeds new rows from them),
+            # decode buckets "1 8 16", and "--watchdog-timeout 3600" on the prefill (it compiles on its first request). Run
+            # split servers unpinned (a 16-core taskset halved the plain split's replay). Same pods, node -95, full-stack
+            # split (prefill-local, prefill first token, --local-max-outstanding 1, SGLANG_NEURON_MOE_BLOCK_MAP=1), plain
+            # split -> speculative split, tok/s a stream p50: chat 298 / 167 / 124 -> 316 / 216 / 176 at 1 / 6 / 13 streams,
+            # tool calls 195 / 120 / 98 -> 212 / 126 / 100; mixed replay greedy chat 135 -> 189, image 138 -> 196, tool
+            # calls 125 -> 139 (sampled 127 -> 181, 131 -> 195, 118 -> 141); first token unchanged; 0 errors. Moderation is
+            # about 6 ms slower: end to end p50 121 -> 127 ms greedy in the mix (118 -> 122 alone), so a deployment that
+            # cares most about moderation latency may keep speculative decode off on split serving.
+            # On split serving with speculative decode, uncomment on BOTH servers: the prefill sends the EAGLE-3 draft
+            # model's prompt state with the KV, so the decode drafts from the real prompt (sglang-neuron vision 416be55,
+            # default off). Chat at 13 streams 180 -> 195 tok/s a stream (+8%), tool calls +3-5%; teacher-forced gate pass.
+            # - {name: QWEN3_VL_SPEC_PD_EARLY_BIND, value: "1"}
+            # Speculative tool calls on a split decode server: the host ranks fill the per-position grammar masks together
+            # (sglang-neuron vision a8c92f6, default off): forced tool calls at 13 streams 94-96 -> 116 tok/s (+22%), 6
+            # streams +15%; masks equal on 7000 checked steps. With it, the grammar step's host path in plain Python
+            # (vision 3b559a9, default off): 13 streams +4.3%, 6 streams +3.5%, 1 stream +3.4%, chat flat.
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT, value: "1"}
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_LEAN, value: "1"}
+            # With both, the speculative grammar step launches behind the step in flight and the host writes the mask
+            # after launch; a late write is caught on every rank and the step redone (sglang-neuron vision b5fe962,
+            # default off): forced tool calls 13 streams 128 -> 162 tok/s a stream (+26%), 6 streams +32%, 1 stream
+            # +35%; chat unchanged; 13/13 constrained identical, teacher-forced 4534/4696 on both, 0 wrong tokens.
+            # Needs sglang-neuron vision 54c2f4d or later: before it, the late-mask redo read the draft carry slot
+            # out of bounds (eagle3.py:419) under load.
+            # - {name: QWEN3_VL_SPEC_GRAMMAR_LATE_MASK, value: "1"}
+            # The decode attention's input norm and QKV projection whole on each core of the LNC2 pair, with the vector
+            # engine output store (sglang-neuron vision db468b5, both default off; uncomment both): chat at 13 streams
+            # 182.0 -> 189.0 tok/s (+3.8%), step 9.57 -> 9.14 ms, teacher-forced equal.
+            # - {name: QWEN3_VL_MOE_ATTN_QKV_NOSHARD, value: "1"}
+            # - {name: QWEN3_VL_LOWC_OMS, value: "vector"}
+            # Above 32 decode rows (13 streams with 2 drafts = 39 rows) the experts picked by the second row chunk go first
+            # in slot order, so its pass runs 28 slots a core (sglang-neuron vision 1172fcd, default off; no-op at 32 rows
+            # or fewer): 13-stream step 11.07 -> 10.49 ms, chat 194 -> 226 tok/s a stream, tool calls 164 -> 171; fp32 sum
+            # order only (teacher-forced 0.9644 vs 0.9649 over 8 runs each).
+            # - {name: QWEN3_VL_LOWC_C2FIRST, value: "1"}
+            # Expert layer at 39 rows (sglang-neuron vision 8e29419): TRIM is exact; C2BD changes sum order only.
+            # Together 13-stream step 9.96 -> 9.71 ms. C2BD still needs more teacher-forced runs.
+            # - {name: QWEN3_VL_LOWC_TRIM, value: "1"}
+            # - {name: QWEN3_VL_LOWC_C2BD, value: "1"}
+            # The verify sampler's shard scores and first maximum in one NKI kernel, and the pool filter and draw in
+            # another (sglang-neuron vision d2746a3, default off): 39-row verify sampler 939 -> 572 us, 13-stream step -3.4%
+            # chat / -3.2% tool calls, 1 and 6 streams -2..3%; 0 token differences over 10,452 rows greedy and sampled.
+            # Needs sglang-neuron vision db72bd8 or later (index guard), and with late mask 54c2f4d or later.
+            # - {name: SGLANG_NEURON_SAMPLER_FUSED, value: "1"}
+            # Speculative verify (13 streams = 26 rows, wide expert layout) stack (sglang-neuron vision 901e69b, all default
+            # off; uncomment all of them, plus QWEN3_VL_LOWC_WIDE, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 above,
+            # which now also apply to the wide layout): decode mask iota made first in the attention kernel, RoPE / position /
+            # mask loads on the Scalar DMA queue, the residual add in the expert kernel up to 64 rows. One pod, one pair: chat
+            # 13 streams 147.3 -> 158.6 tok/s a stream (+7.7%), 6 streams 217.7 -> 222.3, 1 stream 387.2 -> 414.4; 26-row
+            # layer 178 -> 166 us (experts 76.8 -> 70.7, attention 73.4 -> 67.6); image identical, 12/13 constrained
+            # identical (the control flips the same near-tie run to run), teacher-forced top-1 0.9685 / 0.9670 vs 0.9666 / 0.9670
+            # - {name: QWEN3_VL_MOE_ATTN_IOTA_EARLY, value: "1"}
+            # - {name: QWEN3_VL_MOE_ATTN_SMALL_ACT, value: "1"}
+            # - {name: QWEN3_VL_LOWC_RESID_MAX, value: "64"}
+            # Under topk_topp the decode compiles at -O2 (sglang-neuron vision a222d37, default 1; 0 keeps the older -O1):
+            # 1 / 6 / 13 streams 268.5 / 142.1 / 102.1 vs 250.7 / 131.6 / 97.3 tok/s on the same node, seeded sampled answers
+            # identical, teacher-forced gate 411/417 (-O1 409/417)
+            - {name: SGLANG_NEURON_SAMPLED_DECODE_O2, value: "1"}
+            # Under topk_topp: all-greedy decode steps (temperature 0) up to 7 rows run a second program whose tail is the
+            # greedy sampler (sglang-neuron vision 7cb793d, default off). Customer config, same pod: 1 stream 293.5 / 276.4 /
+            # 287.4 vs 267.2 / 267.2 / 266.7 tok/s, moderation 117-118 vs 126-127 ms, 6 streams 149.2 vs 141.6, 13 streams and
+            # half-greedy / half-sampled traffic unchanged; image gate, seeded sampled answers and 13/13 constrained answers
+            # identical. Adds 18 decode programs: warm-up 892 vs 508 s from cache. Sampled requests unchanged.
+            # - {name: SGLANG_NEURON_SAMPLER_GREEDY_TAIL, value: "1"}
+            # 1-token MoE kernel without the cross-core exchange (each core's partial of the whole row, the graph all-reduce sums 32): 1 stream 280.18 vs 279.37 same node, 280.38 vs 279.1-279.9 on a second node; 13 streams flat; gate pass
+            - {name: QWEN3_VL_MOE_T1_NOX, value: "1"}
+            # attention decode split across the two cores by query head (no QKV exchange, no context merge): 1 stream 281.99 vs 280.4 (.22), 284.13 (.9), 283.40 with R4 (.59); 6 and 13 streams flat; gate pass
+            - {name: QWEN3_VL_MOE_ATTN_HEADSPLIT, value: "1"}
+            # image first token, one server at a time on one node (control, candidate, control): 104 / 98 / 108 ms,
+            # text unchanged, same gate answer; all four below together.
+            # the PNG decoder that QWEN3_VL_FAST_PNG uses (5.9 ms for the gate image against 11.5 for PIL)
+            - {name: EXTRA_PIP, value: "imagecodecs"}
+            # the tokenizer decodes PNG with imagecodecs (pyspng as a fallback) instead of PIL
+            - {name: QWEN3_VL_FAST_PNG, value: "1"}
+            # the tokenizer sends uint8 patches (4x fewer bytes); the vision tower normalizes them on device, bit-exact
+            - {name: QWEN3_VL_PIXELS_U8, value: "1"}
+            # images of an already-seen size skip the HF image processor
+            - {name: QWEN3_VL_PIXELS_U8_DIRECT, value: "1"}
+            # the vision tower runs when the request reaches the scheduler, before its prefill is scheduled
+            - {name: QWEN3_VL_VISION_EARLY, value: "1"}
+            # the three below together, one server at a time (control, candidate, control): image first token
+            # 98/89/97 ms on one node, 99/90/99 on another; text unchanged, gate pass.
+            # torch's intra-op threads in the tokenizer process: 96 by default, and each small tensor op of an image
+            # request (the shared-memory copy of its pixels) woke all of them, 4-11 ms instead of 0.5-1
+            - {name: QWEN3_VL_TOKENIZER_TORCH_THREADS, value: "1"}
+            # data-URL images start decoding when the chat request is parsed, under the chat template's render
+            - {name: QWEN3_VL_IMAGE_PREFETCH, value: "1"}
+            # the image processor takes the chat template's prompt ids instead of encoding the prompt a second time
+            - {name: QWEN3_VL_PROMPT_IDS, value: "1"}
+            # a streamed forced tool call sends its id and function name with the first token instead of after the parser
+            # decodes the name (~10 tokens): first token 145-150 / 182-193 / 205-224 -> 83-88 / 90-94 / 94-95 ms at 1 / 6 / 13
+            # streams, same server; tool-call JSON identical with cache flushes; time to first argument unchanged
+            - {name: QWEN3_VL_TOOL_NAME_EARLY, value: "1"}
+            # 1 logs each vision tower call's time with a device sync before the prefill: costs ~3 ms of image first
+            # token (127 vs 124 ms paired), so off
+            - {name: QWEN3_VL_VISION_TIMING, value: "1"}
+            # video input: the second tower graph and the clip's processor path (sglang_patches/qwen3_vl_video.py)
+            - {name: QWEN3_VL_VIDEO, value: "1"}
+            # the tokenizer logs each video request's grid, token runs and the sha256 of its fp32 patches (the CPU
+            # reference prints the same digest)
+            - {name: QWEN3_VL_VIDEO_DIGEST, value: "1"}
+            # the gate and bench clip in media/ (12 frames, 16 fps, 352x208 H.264)
+            - {name: VIDEO_CLIP, value: "cat_sunglasses_12f_352x208.mp4"}
+            # earlier image gate dumps on the node to compare the image answer with (the plugin before video)
+            - {name: IMAGE_GATE_BEFORE, value: ""}
+            - {name: RUN_BENCH, value: "1"}
+            # the scheduler loop's host timeline on TP0 (launch, submit, fences, the wait for outputs) and, inside the
+            # prefill step, the vision tower and the input build; summarized after the server stops
+            - {name: SGLANG_NEURON_HOST_TRACE, value: "/tmp/host_trace"}
+            - {name: SGLANG_NEURON_HOST_TRACE_RANKS, value: "0"}
+            - {name: SGLANG_NEURON_HOST_TRACE_SPANS, value: "sglang_neuron.models.qwen3_vl_moe.vision.VisionEncoder.run,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.build_model_inputs,sglang_neuron.models.qwen3_vl_moe.sglang_model.Qwen3VLRuntime.run_prefill"}
+            # VISION_IMAGE: the gate/bench image in media/ (default cat_832x480.png; the traffic profile: cat_512x295.jpg).
+            # VISION_SERVED_SIZE=WxH: the size the server resizes images to (the grid x 16), so the CPU reference matches
+            - {name: VISION_IMAGE, value: ""}
+            - {name: VISION_SERVED_SIZE, value: ""}
+            # QWEN3_VL_VISION_GRID=t,h,w in 16-px patches (default 1,30,52 = 832x480)
+            - {name: QWEN3_VL_VISION_GRID, value: ""}
+            # GATE_TAG: suffix of the gate dump files on the node cache, so jobs sharing a node keep their own
+            - {name: GATE_TAG, value: "_mgvideo"}
+            - {name: TRAFFIC_BENCH, value: "0"}
+            - {name: TRAFFIC_C, value: "1 6 13"}
+            - {name: TRAFFIC_ROUNDS, value: "3"}
+            # TRAFFIC_ARGS: extra sglang_traffic_bench.py options (e.g. --stagger)
+            - {name: TRAFFIC_ARGS, value: ""}
+            - {name: GATE_TOKENS, value: "128"}
+            - {name: BENCH_C, value: "1 6 13"}
+            - {name: GATE_BATCH, value: ""}
+            - {name: BENCH_REQUESTS, value: "4"}
+            - {name: BENCH_TOKENS, value: "256"}
+            # the CPU reference runs in its own CPU-only job (no Neuron devices held); 1 runs it here after the server
+            - {name: RUN_REFERENCE, value: "0"}
+            - {name: REF_DTYPE, value: "bfloat16"}
+            - {name: KEEP_ALIVE_S, value: "0"}
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: hf-token, key: HF_TOKEN}}
+      volumes:
+        - name: node-cache
+          hostPath: {path: /opt/qwen3-vl-30b-a3b, type: DirectoryOrCreate}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
