@@ -426,6 +426,9 @@ spec:
             # (sglang-neuron vision a8c92f6, default off): forced tool calls at 13 streams 94-96 -> 116 tok/s (+22%), 6
             # streams +15%; masks equal on 7000 checked steps. With it, the grammar step's host path in plain Python
             # (vision 3b559a9, default off): 13 streams +4.3%, 6 streams +3.5%, 1 stream +3.4%, chat flat.
+            # Recommended for forced tool calls (re-measured with late mask off, 2026-12-25): 13-stream step 16.2 -> 12.6 ms,
+            # tool calls 111 -> 144-146 tok/s a stream (+29%), 13/13 identical. Use sglang-neuron vision aa9a679 or later
+            # (fixes a 2.4 MB shared-memory leak per server run).
             # - {name: QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT, value: "1"}
             # - {name: QWEN3_VL_SPEC_GRAMMAR_LEAN, value: "1"}
             # Late mask (launch behind the step in flight, host writes the mask after launch): NOT recommended.
