@@ -451,7 +451,7 @@ spec:
             # - {name: QWEN3_VL_LOWC_TRIM, value: "1"}
             # - {name: QWEN3_VL_LOWC_C2BD, value: "1"}   # not recommended
             # Draft head as NKI kernels (sglang-neuron vision 4cccb62): 13-stream step 10.04 -> 9.93 ms, teacher-forced
-            # agreement 0.9634 -> 0.9673 (answers differ in wording). Needs its own compile cache.
+            # agreement 0.9634 -> 0.9673 (answers differ in wording); no gain on split serving (10.01 vs 10.02 ms). Needs its own compile cache.
             # - {name: QWEN3_VL_SPEC_DRAFT_FUSE, value: "1"}
             # The verify sampler's shard scores and first maximum in one NKI kernel, and the pool filter and draw in
             # another (sglang-neuron vision d2746a3, default off): 39-row verify sampler 939 -> 572 us, 13-stream step -3.4%
