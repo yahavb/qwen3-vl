@@ -335,6 +335,8 @@ spec:
             # 133-198 ms (host sampler 115 / 69 tok/s at 1 / 6). Tool arguments are checked against the schema only for
             # tools sent with "strict": true. The flag turns QWEN3_VL_LM_HEAD_GREEDY's fused head off (sglang-neuron
             # docs/TRAFFIC_LOOP.md, Customer asks). Test: scripts/sglang_grammar_bench.py check / bench.
+            # With EAGLE-3 and topk_topp this needs sglang-neuron vision 89e200d or later (before it, grammar-masked rows
+            # made the device top-k read out of bounds: NRT 1006 crash).
             # - {name: SGLANG_NEURON_DEVICE_GRAMMAR, value: "1"}
             # - {name: SGLANG_NEURON_SAMPLER, value: "topk_topp"}
             # forced tool calls' arguments may start with JSON whitespace (the model's own ' {"'; SGLang's grammar masked
