@@ -62,7 +62,9 @@ compare("server vs HF", ref)
 if args.calibrate:
     import copy
 
-    from transformers.models.qwen3_vl import modeling_qwen3_vl as hf
+    import sys
+
+    hf = sys.modules[type(visual).__module__]  # the MoE model's own modeling module (its tower's globals)
 
     full = visual
     visual = copy.deepcopy(full).to(torch.bfloat16)
