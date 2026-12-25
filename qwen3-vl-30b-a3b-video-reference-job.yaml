@@ -56,7 +56,7 @@ spec:
               # TOWER_DUMP: the video job's tower rows (QWEN3_VL_VIDEO_DUMP) against HF's tower on the same patches
               if [ -n "${TOWER_DUMP:-}" ] && [ -s "/cache/reference/$TOWER_DUMP" ]; then
                 echo "════════ VIDEO TOWER CHECK ════════"
-                python3 scripts/video_tower_check.py --model-dir "$MODEL_DIR" --dump "/cache/reference/$TOWER_DUMP" || echo "TOWER CHECK FAILED"
+                for DT in $REF_DTYPES; do python3 scripts/video_tower_check.py --model-dir "$MODEL_DIR" --dtype "$DT" --dump "/cache/reference/$TOWER_DUMP" || echo "TOWER CHECK FAILED"; done
               fi
               echo "════════ REFERENCE DONE ════════"
           resources:
