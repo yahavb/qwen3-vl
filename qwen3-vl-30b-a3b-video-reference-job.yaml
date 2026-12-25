@@ -25,7 +25,7 @@ spec:
       restartPolicy: Never
       nodeSelector:
         node-type: trn3-dev1
-        kubernetes.io/hostname: ip-192-168-192-9.us-east-2.compute.internal
+        kubernetes.io/hostname: ip-192-168-192-72.us-east-2.compute.internal
       tolerations:
         - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}
       containers:
@@ -53,6 +53,11 @@ spec:
                 [ -s "$OUT" ] && python3 -c "import json; r=json.load(open('$OUT')); print('REFERENCE answer:', repr(r['answer'])); s=r.get('score'); print('SCORE', s and {k: s[k] for k in ('tokens', 'agree', 'ce', 'disagreements')})"
                 [ -s "$OUT" ] && [ -n "$DUMP" ] && python3 scripts/sglang_vision_client.py compare --dump "$DUMP" --reference "$OUT" || true
               done
+              # TOWER_DUMP: the video job's tower rows (QWEN3_VL_VIDEO_DUMP) against HF's tower on the same patches
+              if [ -n "${TOWER_DUMP:-}" ] && [ -s "/cache/reference/$TOWER_DUMP" ]; then
+                echo "════════ VIDEO TOWER CHECK ════════"
+                python3 scripts/video_tower_check.py --model-dir "$MODEL_DIR" --dump "/cache/reference/$TOWER_DUMP" || echo "TOWER CHECK FAILED"
+              fi
               echo "════════ REFERENCE DONE ════════"
           resources:
             requests: {cpu: 96, memory: 280Gi}
@@ -69,6 +74,7 @@ spec:
             - {name: MODEL_ID, value: "Qwen/Qwen3-VL-30B-A3B-Instruct"}
             - {name: GATE_DUMP, value: "gate_latest_mgvideo_video.json"}
             - {name: VISION_VIDEO, value: "cat_sunglasses_12f_352x208.mp4"}
+            - {name: TOWER_DUMP, value: "video_rows_mgvideo.pt"}
             - {name: GATE_TOKENS, value: "128"}
             # the gate image in media/ and the server's resize (WxH), as in the serving job
             - {name: VISION_IMAGE, value: ""}
