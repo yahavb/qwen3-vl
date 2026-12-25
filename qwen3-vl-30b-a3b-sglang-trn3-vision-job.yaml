@@ -428,12 +428,9 @@ spec:
             # (vision 3b559a9, default off): 13 streams +4.3%, 6 streams +3.5%, 1 stream +3.4%, chat flat.
             # - {name: QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT, value: "1"}
             # - {name: QWEN3_VL_SPEC_GRAMMAR_LEAN, value: "1"}
-            # With both, the speculative grammar step launches behind the step in flight and the host writes the mask
-            # after launch; a late write is caught on every rank and the step redone (sglang-neuron vision b5fe962,
-            # default off): forced tool calls 13 streams 128 -> 162 tok/s a stream (+26%), 6 streams +32%, 1 stream
-            # +35%; chat unchanged; 13/13 constrained identical, teacher-forced 4534/4696 on both, 0 wrong tokens.
-            # Needs sglang-neuron vision 54c2f4d or later: before it, the late-mask redo read the draft carry slot
-            # out of bounds (eagle3.py:419) under load.
+            # Late mask (launch behind the step in flight, host writes the mask after launch): NOT recommended.
+            # Its earlier +26-35% on tool calls came from two correctness holes (a host-load timing bound and a
+            # first-step redo); with both fixed (sglang-neuron vision e700c6c) it equals late mask off at 1/6/13 streams.
             # - {name: QWEN3_VL_SPEC_GRAMMAR_LATE_MASK, value: "1"}
             # The decode attention's input norm and QKV projection whole on each core of the LNC2 pair, with the vector
             # engine output store (sglang-neuron vision db468b5, both default off; uncomment both): chat at 13 streams
